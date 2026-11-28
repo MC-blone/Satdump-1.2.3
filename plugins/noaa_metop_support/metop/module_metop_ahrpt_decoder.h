@@ -64,6 +64,7 @@ namespace metop
         time_t   last_sync_time    = 0;
         time_t   last_normal_sync  = 0;
         time_t   last_fix_time     = 0;
+        time_t   last_asm_seen     = 0;
 
         std::atomic<bool>     fixing_active{false};
         std::atomic<uint64_t> fixed_sync_count{0};

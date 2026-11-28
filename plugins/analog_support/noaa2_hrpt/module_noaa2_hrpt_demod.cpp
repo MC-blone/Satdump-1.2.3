@@ -93,8 +93,11 @@ namespace noaa2_hrpt
         // 1/sample_rate, so compensate by fe_decim to keep exactly the same
         // output level the old 3 MS/s chain produced (otherwise the video would
         // clip inside the +/-1 clamp and decoding would break).
+        // QuadratureDemodBlock stores 1/gain and multiplies by it, and the
+        // phase step itself grows with 1/sample_rate: to keep the old output
+        // level the gain ARGUMENT has to be multiplied by the decimation.
         fm2 = std::make_shared<dsp::QuadratureDemodBlock>(filt_lp->output_stream,
-                                                          (2.0f / float(M_PI)) / (float)fe_decim);
+                                                          (2.0f / float(M_PI)) * (float)fe_decim);
 
         // Resample to the requested audio rate.
         const unsigned fe_int = (unsigned)std::lround(fe_rate);

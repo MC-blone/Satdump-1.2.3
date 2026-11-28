@@ -147,8 +147,10 @@ namespace metop
         size_t recent_header_pos = 0;
 
         std::vector<uint8_t> fix_ok(fix_buffer.size() / (size_t)d_cadu_size + 1);
+        std::vector<uint8_t> fix_bits((size_t)d_cadu_size * 8 * 4);
 
         last_normal_sync = time(NULL);
+        last_asm_seen = time(NULL);
 
         uint64_t hits_snapshot = 0;
         time_t   hits_time = time(NULL);
@@ -281,14 +283,28 @@ namespace metop
                     // alive: only a hard NOSYNC counts against it.
                     if (def_state != deframer.STATE_NOSYNC)
                     {
+                        // The fix is only ever a stand-in for the real
+                        // deframer. Release it the moment the deframer is
+                        // SYNCING or SYNCED again, so it can never stay on
+                        // (and hold the Viterbi hostage while coasting).
                         last_normal_sync = now;
                         fix_suspended = false;
+                        fix_framer.reset();
+                        fixing_active.store(false);
                     }
                     else if (d_fix_timeout > 0 && now - last_normal_sync > d_fix_timeout)
                     {
                         // Main decoder unsynced for too long: stop injecting.
                         fix_suspended = true;
                         fix_framer.reset();
+                        fixing_active.store(false);
+                    }
+                    else if (fix_framer.locked() && last_asm_seen != 0 && now - last_asm_seen > 3)
+                    {
+                        // Locked but no confirmed ASM for a while: drop the
+                        // coast and let Viterbi re-acquire by itself.
+                        fix_framer.reset();
+                        fixing_active.store(false);
                     }
 
                     if (vit_state != 0 && !fix_suspended)
@@ -298,13 +314,29 @@ namespace metop
                                                    max_fix, fix_ok.data());
                         fix_asm_best.store(fix_framer.lastBlockBestDistance());
                         fix_asm_hits.store(fix_framer.asmHits());
+                        if (fix_framer.lastBlockHits() > 0)
+                            last_asm_seen = now;
                         fix_lock_progress.store(fix_framer.locked() ? d_fix_lock_syncs
                                                                     : fix_framer.consecutive());
 
-                        if (def_state == deframer.STATE_NOSYNC)
+                        if (def_state == deframer.STATE_NOSYNC && nfix > 0)
                         {
+                            // Put 1ACFFC1D back at the expected position and
+                            // feed the result to the ORIGINAL deframer, exactly
+                            // like a normal block: it frames, we then run
+                            // Reed-Solomon and clear the cache.
+                            const int cadu_bits = d_cadu_size * 8;
+                            int nbits = 0;
                             for (int i = 0; i < nfix && i < max_fix; i++)
-                                emit_cadu(&fix_buffer[(size_t)i * d_cadu_size], true, fix_ok[i] != 0);
+                            {
+                                const uint8_t *c = &fix_buffer[(size_t)i * d_cadu_size];
+                                for (int b = 0; b < cadu_bits && nbits < (int)fix_bits.size(); b++)
+                                    fix_bits[nbits++] = (uint8_t)((c[b >> 3] >> (7 - (b & 7))) & 1);
+                            }
+
+                            int fframes = deframer.work(fix_bits.data(), nbits, frame_buffer.data());
+                            for (int i = 0; i < fframes; i++)
+                                emit_cadu(&frame_buffer[(size_t)i * d_cadu_size], true, true);
                         }
                     }
                     else
@@ -339,7 +371,8 @@ namespace metop
 
                 // Reset Viterbi after 10 unsynced blocks, but never while the
                 // fix path is holding the stream: it needs a stable bit phase.
-                bool fix_holding = use_fix && !fix_suspended && fix_framer.locked();
+                bool fix_holding = use_fix && !fix_suspended &&
+                                   last_asm_seen != 0 && now - last_asm_seen <= 2;
                 if (deframer.getState() == deframer.STATE_NOSYNC && !fix_holding)
                 {
                     noSyncsRuns++;
@@ -479,7 +512,8 @@ namespace metop
                 else
                     ImGui::TextColored(style::theme.green, "SYNCED");
 
-                ImGui::Text("Fixed : %s", format_count(fixed_sync_count.load()).c_str());
+                if (use_fix)
+                    ImGui::Text("Fixed : %s", format_count(fixed_sync_count.load()).c_str());
             }
 
             ImGui::Spacing();
@@ -503,7 +537,8 @@ namespace metop
             }
 
             ImGui::Spacing();
-            ImGui::Checkbox("Show Fix Info", &show_fix_window);
+            if (use_fix)
+                ImGui::Checkbox("Show Fix Info", &show_fix_window);
         }
         ImGui::EndGroup();
 
@@ -513,7 +548,7 @@ namespace metop
         ImGui::End();
 
         // Fix info window
-        if (show_fix_window)
+        if (use_fix && show_fix_window)
         {
             if (ImGui::Begin("MetOp AHRPT Fix Info", &show_fix_window))
             {
