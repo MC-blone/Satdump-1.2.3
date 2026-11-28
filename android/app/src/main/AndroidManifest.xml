@@ -32,17 +32,6 @@
             android:excludeFromRecents="true"
             android:noHistory="true" />
 
-        <provider
-            android:name="SatDumpDocumentsProvider"
-            android:authorities="org.satdump.mc.documents"
-            android:exported="true"
-            android:grantUriPermissions="true"
-            android:permission="android.permission.MANAGE_DOCUMENTS">
-            <intent-filter>
-                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
-            </intent-filter>
-        </provider>
-
     </application>
 
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />

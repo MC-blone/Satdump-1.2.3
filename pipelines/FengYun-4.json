@@ -67,11 +67,11 @@
             "baseband": {},
             "bbframe": {
                 "dvbs2_demod": {
-                    "symbolrate": 120e3,
+                    "symbolrate": 150e3,
                     "rrc_alpha": 0.4444444444444444444444,
                     "pll_bw": 0.008,
                     "clock_alpha": 2.5e-3,
-                    "modcod": 10,
+                    "modcod": 19,
                     "sof_thresold": 10
                 }
             },
@@ -119,11 +119,11 @@
             "baseband": {},
             "bbframe": {
                 "dvbs2_demod": {
-                    "symbolrate": 120e3,
+                    "symbolrate": 150e3,
                     "rrc_alpha": 0.4444444444444444444444,
                     "pll_bw": 0.008,
                     "clock_alpha": 2.5e-3,
-                    "modcod": 10,
+                    "modcod": 19,
                     "sof_thresold": 10
                 }
             },

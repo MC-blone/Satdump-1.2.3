@@ -5,6 +5,8 @@
 #include "common/codings/viterbi/viterbi_3_4.h"
 #include <fstream>
 #include <ctime>
+#include <atomic>
+#include <cstdint>
 
 #include "common/ccsds/ccsds_aos/demuxer.h"
 #include "../instruments/avhrr/avhrr_reader.h"
@@ -38,13 +40,15 @@ namespace metop
         ccsds::ccsds_aos::Demuxer demuxer_vcid9;
         ccsds::ccsds_aos::Demuxer demuxer_vcid10;
 
-        // ★ Fix 状态
-        bool   use_fix           = false;
-        int    consecutive_syncs = 0;
-        time_t last_sync_time    = 0;
-        bool   fixing_active     = false;
+        // Fix state
+        bool     use_fix           = false;
+        uint64_t consecutive_syncs = 0;
+        time_t   last_sync_time    = 0;
+        std::atomic<bool>     fixing_active{false};
+        std::atomic<uint64_t> fixed_sync_count{0};
+        time_t   last_fix_time     = 0;
 
-        // ★ UI
+        // UI
         bool   show_fix_window   = false;
         float  ber_history[200];
 

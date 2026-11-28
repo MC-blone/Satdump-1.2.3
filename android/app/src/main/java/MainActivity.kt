@@ -35,6 +35,11 @@ import android.text.InputType
 
 import android.view.WindowManager
 
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
 fun Intent?.getFilePath(context: Context): String {
     return this?.data?.let { data -> RealPathUtil.getRealPath(context, data) ?: "" } ?: ""
 }
@@ -157,6 +162,162 @@ class MainActivity : NativeActivity() {
 
     private var unicodeCharacterQueue: LinkedBlockingQueue<Int> = LinkedBlockingQueue()
 
+
+    // ---------------------------------------------------------------------
+    // Log export
+    //
+    // SatDump writes satdump-YYYYMMDDTHHMMSS.log into filesDir. That directory
+    // is private and not reachable from a file manager once the DocumentsProvider
+    // mount is gone, so copy the logs to
+    //   /storage/emulated/0/Android/data/<package>/files/logs/
+    // on every start. Also capture a logcat snapshot named
+    //   satdump-Android-YYYYMMDDTHHMMSS.log
+    // next to them. Every step is best-effort: a permission/storage error must
+    // never prevent the app from loading.
+    // ---------------------------------------------------------------------
+
+    private fun logTimestamp(): String =
+        SimpleDateFormat("yyyyMMdd'T'HHmmss", Locale.US).format(Date())
+
+    private fun getExternalLogsDir(): File? {
+        return try {
+            val base = getExternalFilesDir(null) ?: return null
+            val dir = File(base, "logs")
+            if (!dir.exists() && !dir.mkdirs()) {
+                Log.w(TAG, "Cannot create external log directory: " + dir.absolutePath)
+                return null
+            }
+            if (!dir.isDirectory || !dir.canWrite()) {
+                Log.w(TAG, "External log directory is not writable: " + dir.absolutePath)
+                return null
+            }
+            dir
+        } catch (e: Throwable) {
+            Log.w(TAG, "External log directory unavailable: " + e.message)
+            null
+        }
+    }
+
+    private fun copyLogsToExternal(): Int {
+        val dir = getExternalLogsDir() ?: return 0
+        var copied = 0
+        try {
+            val files = filesDir.listFiles() ?: return 0
+            for (f in files) {
+                if (!f.isFile) continue
+                if (!f.name.startsWith("satdump-") || !f.name.endsWith(".log")) continue
+                try {
+                    FileInputStream(f).use { input ->
+                        FileOutputStream(File(dir, f.name)).use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+                    copied++
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Failed to copy " + f.name + ": " + e.message)
+                }
+            }
+            Log.i(TAG, "Copied " + copied + " log(s) to " + dir.absolutePath)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Log copy failed: " + e.message)
+        }
+        return copied
+    }
+
+    private fun dumpAndroidLog(): File? {
+        val dir = getExternalLogsDir() ?: filesDir
+        val outFile = File(dir, "satdump-Android-" + logTimestamp() + ".log")
+        try {
+            val pkgInfo = packageManager.getPackageInfo(packageName, 0)
+            outFile.bufferedWriter().use { writer ->
+                writer.write("# SatDump Android log\n")
+                writer.write("# package : " + packageName + "\n")
+                writer.write("# version : " + pkgInfo.versionName + " (" + pkgInfo.versionCode + ")\n")
+                writer.write("# device  : " + android.os.Build.MANUFACTURER + " " +
+                        android.os.Build.MODEL + ", Android " + android.os.Build.VERSION.RELEASE +
+                        " (API " + android.os.Build.VERSION.SDK_INT + ")\n")
+                writer.write("# date    : " + Date().toString() + "\n\n")
+
+                val pb = ProcessBuilder(
+                    "/system/bin/logcat", "-b", "all", "-d",
+                    "-v", "threadtime", "-t", "20000"
+                )
+                pb.redirectErrorStream(true)
+                val process = pb.start()
+                process.inputStream.bufferedReader().use { reader ->
+                    reader.copyTo(writer)
+                }
+                if (!process.waitFor(8, TimeUnit.SECONDS)) {
+                    process.destroy()
+                    writer.write("\n[logcat timed out]\n")
+                }
+                writer.write("\n# end of logcat\n")
+            }
+            Log.i(TAG, "Android log written to " + outFile.absolutePath)
+            return outFile
+        } catch (e: Throwable) {
+            Log.w(TAG, "Android log capture failed: " + e.message)
+            try {
+                outFile.appendText("\n[logcat capture failed: " + e + "]\n")
+            } catch (_: Throwable) {
+            }
+            return null
+        }
+    }
+
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                val dir = getExternalLogsDir() ?: filesDir
+                val f = File(dir, "satdump-Android-crash-" + logTimestamp() + ".log")
+                f.bufferedWriter().use { writer ->
+                    writer.write("# SatDump Android crash\n")
+                    writer.write("# thread  : " + thread.name + "\n")
+                    writer.write("# date    : " + Date().toString() + "\n\n")
+                    throwable.printStackTrace(java.io.PrintWriter(writer))
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Crash log write failed: " + e.message)
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun startLogExport() {
+        Thread {
+            // Copy existing logs right away, then again after init so the current
+            // satdump-*.log is included, and finally grab the Android layer logs.
+            try {
+                copyLogsToExternal()
+            } catch (e: Throwable) {
+                Log.w(TAG, "Early log copy failed: " + e.message)
+            }
+
+            try {
+                Thread.sleep(3000)
+            } catch (_: InterruptedException) {
+                // Continue and export whatever is available.
+            }
+
+            try {
+                copyLogsToExternal()
+            } catch (e: Throwable) {
+                Log.w(TAG, "Startup log copy failed: " + e.message)
+            }
+
+            try {
+                dumpAndroidLog()
+            } catch (e: Throwable) {
+                Log.w(TAG, "Android log dump failed: " + e.message)
+            }
+        }.apply {
+            isDaemon = true
+            name = "SatDumpLogExport"
+            start()
+        }
+    }
+
     public override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -189,6 +350,18 @@ class MainActivity : NativeActivity() {
 
         editText = et
         setContentView(mLayout)
+
+        // Best-effort: never let log export prevent the app from starting.
+        try {
+            installCrashLogger()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Crash logger setup failed: " + e.message)
+        }
+        try {
+            startLogExport()
+        } catch (e: Throwable) {
+            Log.w(TAG, "Log export setup failed: " + e.message)
+        }
     }
 
     public fun getAppDir(): String {
