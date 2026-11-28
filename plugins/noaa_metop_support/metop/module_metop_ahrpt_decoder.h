@@ -3,6 +3,7 @@
 #include "core/module.h"
 #include "common/codings/deframing/bpsk_ccsds_deframer.h"
 #include "common/codings/viterbi/viterbi_3_4.h"
+#include "metop_fix_framer.h"
 #include <fstream>
 #include <ctime>
 #include <atomic>
@@ -16,10 +17,25 @@ namespace metop
 {
     class MetOpAHRPTDecoderModule : public ProcessingModule
     {
+    public:
+        // What the fix path is currently doing, for the UI.
+        enum FixUiState
+        {
+            FIX_OFF = 0,      // use_fix disabled
+            FIX_WAIT_VITERBI, // Viterbi not locked, nothing to fix
+            FIX_NORMAL_SYNC,  // deframer SYNCED, fix not used (normal decoding)
+            FIX_LOCKING,      // collecting the first N consecutive ASMs
+            FIX_ACTIVE,       // locked, injecting CADUs at the predicted positions
+            FIX_SUSPENDED     // main decoder has been NOSYNC for too long
+        };
+
     protected:
         int   d_viterbi_outsync_after;
         float d_viterbi_ber_thresold;
         int   d_cadu_size;
+        int   d_fix_asm_errors;
+        int   d_fix_lock_syncs;
+        int   d_fix_timeout;
 
         uint8_t *viterbi_out;
         int8_t  *soft_buffer;
@@ -31,6 +47,7 @@ namespace metop
 
         viterbi::Viterbi3_4 viterbi;
         deframing::BPSK_CCSDS_Deframer deframer;
+        ASMFixFramer fix_framer;
 
         int errors[4];
 
@@ -42,11 +59,20 @@ namespace metop
 
         // Fix state
         bool     use_fix           = false;
+        bool     fix_suspended     = false;
         uint64_t consecutive_syncs = 0;
         time_t   last_sync_time    = 0;
+        time_t   last_normal_sync  = 0;
+        time_t   last_fix_time     = 0;
+
         std::atomic<bool>     fixing_active{false};
         std::atomic<uint64_t> fixed_sync_count{0};
-        time_t   last_fix_time     = 0;
+        std::atomic<uint64_t> fix_coasted_count{0};
+        std::atomic<uint64_t> fix_duplicates{0};
+        std::atomic<uint64_t> fix_asm_hits{0};
+        std::atomic<int>      fix_asm_best{32};
+        std::atomic<int>      fix_lock_progress{0};
+        std::atomic<int>      fix_ui_state{FIX_OFF};
 
         // UI
         bool   show_fix_window   = false;

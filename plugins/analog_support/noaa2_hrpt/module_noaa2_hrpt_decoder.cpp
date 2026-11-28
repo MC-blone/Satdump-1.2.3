@@ -191,6 +191,8 @@ namespace noaa2_hrpt
         }
 
         std::vector<uint8_t> raw(65536);
+        std::vector<uint8_t> conv;   // 8-bit image samples for one input chunk
+        conv.reserve(raw.size());
         time_t last_log = 0;
 
         while (input_data_type == DATA_FILE ? (bool)in : input_active.load()) {
@@ -207,27 +209,36 @@ namespace noaa2_hrpt
                 bytes_read = raw.size();
             }
 
+            // Convert outside the image lock: the lock is only held for the
+            // bulk append below, so the UI never has to wait for a 64 KB
+            // sample-by-sample loop.
+            if (is_u8) {
+                conv.assign(raw.begin(), raw.begin() + bytes_read);
+            } else {
+                const size_t n = (bytes_read & ~(size_t)1) / 2;
+                conv.resize(n);
+                const uint8_t *src = raw.data();
+                for (size_t i = 0; i < n; ++i) {
+                    int16_t sample;
+                    std::memcpy(&sample, src + i * 2, sizeof(sample));
+                    int value = ((int)sample >> 8) + 128;
+                    conv[i] = (uint8_t)(value < 0 ? 0 : (value > 255 ? 255 : value));
+                }
+            }
+
             {
                 std::lock_guard<std::mutex> lock(img_mtx);
-                if (is_u8) {
-                    for (size_t i = 0; i < bytes_read; ++i) {
-                        current_line.push_back(raw[i]);
-                        if ((int)current_line.size() == sp_out) {
-                            full_imagebuf.insert(full_imagebuf.end(), current_line.begin(), current_line.end());
-                            current_line.clear(); ++line_cnt;
-                        }
-                    }
-                } else {
-                    size_t usable = bytes_read & ~(size_t)1;
-                    for (size_t i = 0; i < usable; i += 2) {
-                        int16_t sample;
-                        std::memcpy(&sample, raw.data() + i, sizeof(sample));
-                        int value = std::clamp(((int)sample >> 8) + 128, 0, 255);
-                        current_line.push_back((uint8_t)value);
-                        if ((int)current_line.size() == sp_out) {
-                            full_imagebuf.insert(full_imagebuf.end(), current_line.begin(), current_line.end());
-                            current_line.clear(); ++line_cnt;
-                        }
+                const size_t total = conv.size();
+                size_t off = 0;
+                while (off < total) {
+                    const size_t need = (size_t)sp_out - current_line.size();
+                    const size_t take = std::min(need, total - off);
+                    current_line.insert(current_line.end(), conv.begin() + off, conv.begin() + off + take);
+                    off += take;
+                    if ((int)current_line.size() >= sp_out) {
+                        full_imagebuf.insert(full_imagebuf.end(), current_line.begin(), current_line.end());
+                        current_line.clear();
+                        ++line_cnt;
                     }
                 }
             }

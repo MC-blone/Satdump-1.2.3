@@ -8,6 +8,7 @@
 #include <vector>
 #include <numeric>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 
 namespace noaa2_hrpt
@@ -49,16 +50,30 @@ namespace noaa2_hrpt
         // wide enough that the input is not resampled; agc keeps the input rate.
         BaseDemodModule::initb();
 
-        double subcarrier = 99000.0;
-        double bw = 200000.0;
+        const double subcarrier = 99000.0;
+        const double bw = 200000.0;
 
-        // 99 kHz subcarrier band-pass (200 kHz wide).
-        filt1 = std::make_shared<dsp::FIRBlock<complex_t>>(
+        // The 99 kHz subcarrier only carries ~200 kHz, so there is no point in
+        // running the rest of the chain at the full input rate. Decimate right
+        // after the band-pass to ~500 kS/s (x6 at 3 MS/s, x5 at 2.4 MS/s).
+        // This is the single biggest speedup: both FIRs used to run at 3 MS/s.
+        fe_decim = std::max(1, (int)std::lround(d_samplerate / 500000.0));
+        fe_rate = d_samplerate / (double)fe_decim;
+        while (fe_decim > 1 && fe_rate < 450000.0)
+        {
+            fe_decim--;
+            fe_rate = d_samplerate / (double)fe_decim;
+        }
+
+        // 99 kHz subcarrier band-pass (200 kHz wide), decimating in the same
+        // block so the filter only runs once per output sample.
+        filt1 = std::make_shared<dsp::DecimatingFIRBlock<complex_t>>(
             agc->output_stream,
-            dsp::firdes::band_pass(1.0, (double)d_samplerate,
+            dsp::firdes::band_pass(1.0, d_samplerate,
                                    subcarrier - bw / 2.0,
                                    subcarrier + bw / 2.0,
-                                   10000.0));
+                                   10000.0),
+            fe_decim);
 
         // First FM demodulation.
         fm1 = std::make_shared<dsp::QuadratureDemodBlock>(filt1->output_stream, 2.0f / float(M_PI));
@@ -66,23 +81,102 @@ namespace noaa2_hrpt
         // real -> complex
         rtc = std::make_shared<dsp::RealToComplexBlock>(fm1->output_stream);
 
-        // Shift the subcarrier to 0 Hz.
-        fsh = std::make_shared<dsp::FreqShiftBlock>(rtc->output_stream, (double)d_samplerate, -subcarrier);
+        // Shift the subcarrier to 0 Hz (at the decimated rate).
+        fsh = std::make_shared<dsp::FreqShiftBlock>(rtc->output_stream, fe_rate, -subcarrier);
 
-        // 40 kHz low-pass.
+        // 40 kHz low-pass, now at ~500 kS/s instead of 3 MS/s.
         filt_lp = std::make_shared<dsp::FIRBlock<complex_t>>(
             fsh->output_stream,
-            dsp::firdes::low_pass(1.0, (double)d_samplerate, 40000.0, 10000.0));
+            dsp::firdes::low_pass(1.0, fe_rate, 40000.0, 10000.0));
 
-        // Second FM demodulation.
-        fm2 = std::make_shared<dsp::QuadratureDemodBlock>(filt_lp->output_stream, 2.0f / float(M_PI));
+        // Second FM demodulation. A quadrature discriminator output scales with
+        // 1/sample_rate, so compensate by fe_decim to keep exactly the same
+        // output level the old 3 MS/s chain produced (otherwise the video would
+        // clip inside the +/-1 clamp and decoding would break).
+        fm2 = std::make_shared<dsp::QuadratureDemodBlock>(filt_lp->output_stream,
+                                                          (2.0f / float(M_PI)) / (float)fe_decim);
 
         // Resample to the requested audio rate.
-        unsigned g = std::gcd((unsigned)audio_samplerate, (unsigned)d_samplerate);
+        const unsigned fe_int = (unsigned)std::lround(fe_rate);
+        const unsigned g = std::gcd((unsigned)audio_samplerate, fe_int);
         rsp = std::make_shared<dsp::RationalResamplerBlock<float>>(
             fm2->output_stream,
             (unsigned)(audio_samplerate / g),
-            (unsigned)(d_samplerate / g));
+            (unsigned)(fe_int / g));
+
+        // Playback only: proper anti-alias + interpolation to 44100.
+        play_rs.setup((double)audio_samplerate, (double)play_samplerate);
+
+        logger->info("Front-end : x" + std::to_string(fe_decim) + " decimation, " +
+                     std::to_string((int)std::lround(fe_rate)) + " S/s");
+        logger->info("Audio out : " + std::to_string(audio_samplerate) +
+                     " Hz, playback " + std::to_string(play_samplerate) + " Hz");
+    }
+
+    void NOAA2HRPTDemodModule::PlayResampler::setup(double in_rate, double out_rate)
+    {
+        const double cutoff = out_rate * 0.36;
+        const double transition = out_rate * 0.08;
+        taps = dsp::firdes::low_pass(1.0, in_rate, cutoff, transition);
+        hist.assign(taps.size() > 0 ? taps.size() - 1 : 0, 0.0f);
+        buf.clear();
+        filtered.clear();
+        step = in_rate / out_rate;
+        rel = 0.0;
+        prev = 0.0f;
+    }
+
+    void NOAA2HRPTDemodModule::PlayResampler::process(const int16_t *in, int n, std::vector<int16_t> &out)
+    {
+        out.clear();
+        if (n <= 0 || taps.empty() || step <= 0.0)
+            return;
+
+        const int nt = (int)taps.size();
+        const size_t hsz = hist.size();
+
+        buf.resize(hsz + (size_t)n);
+        if (hsz)
+            std::memcpy(buf.data(), hist.data(), hsz * sizeof(float));
+        for (int i = 0; i < n; i++)
+            buf[hsz + (size_t)i] = (float)in[i];
+
+        filtered.resize((size_t)n);
+        for (int i = 0; i < n; i++)
+        {
+            const float *src = &buf[(size_t)i];
+            float acc = 0.0f;
+            for (int j = 0; j < nt; j++)
+                acc += src[j] * taps[(size_t)j];
+            filtered[(size_t)i] = acc;
+        }
+
+        if (hsz)
+            std::memcpy(hist.data(), &buf[hsz + (size_t)n - hsz], hsz * sizeof(float));
+
+        out.reserve((size_t)((double)n / step) + 4);
+        double p = rel;
+        for (;;)
+        {
+            const int i = (int)std::floor(p);
+            if (i + 1 > n - 1)
+                break;
+
+            const float a = (i < 0) ? prev : filtered[(size_t)i];
+            const float b = filtered[(size_t)(i + 1)];
+            const float f = (float)(p - (double)i);
+            const float v = a + (b - a) * f;
+
+            int iv = (int)std::lrintf(v);
+            if (iv > 32767) iv = 32767;
+            else if (iv < -32768) iv = -32768;
+            out.push_back((int16_t)iv);
+
+            p += step;
+        }
+
+        rel = p - (double)n;
+        prev = filtered[(size_t)(n - 1)];
     }
 
     void NOAA2HRPTDemodModule::process()
@@ -131,7 +225,7 @@ namespace noaa2_hrpt
         {
             enable_audio = true;
             audio_sink = audio::get_default_sink();
-            audio_sink->set_samplerate((uint64_t)audio_samplerate);
+            audio_sink->set_samplerate((uint64_t)play_samplerate);
             audio_sink->start();
         }
 
@@ -171,6 +265,7 @@ namespace noaa2_hrpt
             if (enable_audio && play_audio && audio_volume > 0.0f)
             {
                 static thread_local std::vector<int16_t> play_buf;
+                static thread_local std::vector<int16_t> play_out;
                 if ((int)play_buf.size() < dat_size)
                     play_buf.resize(dat_size);
 
@@ -186,7 +281,9 @@ namespace noaa2_hrpt
                     int32_t v = (int32_t)(output_wav_buffer[i] * audio_volume * carrier);
                     play_buf[i] = (int16_t)std::clamp(v, -32768, 32767);
                 }
-                audio_sink->push_samples(play_buf.data(), dat_size);
+                play_rs.process(play_buf.data(), dat_size, play_out);
+                if (!play_out.empty())
+                    audio_sink->push_samples(play_out.data(), (int)play_out.size());
             }
 
             if (write_wav)

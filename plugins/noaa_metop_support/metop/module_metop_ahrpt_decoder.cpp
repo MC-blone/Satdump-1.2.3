@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "common/widgets/themed_widgets.h"
 #include "common/codings/randomization.h"
+#include "metop_fix_framer.h"
 
 #include "common/ccsds/ccsds_aos/vcdu.h"
 #include "common/ccsds/ccsds_aos/demuxer.h"
@@ -10,6 +11,7 @@
 #include "instruments/iasi/iasi_imaging_reader.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,8 +54,12 @@ namespace metop
           d_viterbi_outsync_after(parameters["viterbi_outsync_after"].get<int>()),
           d_viterbi_ber_thresold(parameters["viterbi_ber_thresold"].get<float>()),
           d_cadu_size(parameters.contains("cadu_size") ? parameters["cadu_size"].get<int>() : 1024),
+          d_fix_asm_errors(parameters.contains("fix_asm_errors") ? parameters["fix_asm_errors"].get<int>() : 4),
+          d_fix_lock_syncs(parameters.contains("fix_lock_syncs") ? parameters["fix_lock_syncs"].get<int>() : 5),
+          d_fix_timeout(parameters.contains("fix_timeout") ? parameters["fix_timeout"].get<int>() : 120),
           viterbi(d_viterbi_ber_thresold, d_viterbi_outsync_after, BUFFER_SIZE),
           deframer(d_cadu_size * 8),
+          fix_framer(d_cadu_size * 8, CCSDS_SYNC_WORD, d_fix_asm_errors, d_fix_lock_syncs),
           avhrr_reader(false, -1),
           demuxer_vcid9(882, true),
           demuxer_vcid10(882, true)
@@ -116,7 +122,10 @@ namespace metop
         logger->info("Using input symbols " + d_input_file);
         logger->info("Decoding to " + cadu_path);
         logger->info("CADU size: " + std::to_string(d_cadu_size));
-        logger->info("use_fix  : " + std::string(use_fix ? "true" : "false"));
+        logger->info("use_fix  : " + std::string(use_fix ? "true" : "false") +
+                     ", ASM tolerance: " + std::to_string(d_fix_asm_errors) + " bit" +
+                     ", lock after: " + std::to_string(d_fix_lock_syncs) + " syncs" +
+                     ", timeout: " + std::to_string(d_fix_timeout) + " s");
 
         time_t lastTime = 0;
 
@@ -125,6 +134,88 @@ namespace metop
         std::vector<uint8_t> frame_buffer(d_cadu_size * 10);
 
         int noSyncsRuns = 0;
+
+        // Buffers used by the fix path. At most two CADUs can complete per
+        // block (block bits / CADU bits), keep some slack.
+        std::vector<uint8_t> fix_buffer((size_t)d_cadu_size * 4);
+
+        // Recently emitted VCDU headers (8 bytes after the ASM, derandomized)
+        // used to suppress frames emitted twice: once by the deframer and once
+        // by the fix path.
+        std::array<uint64_t, 256> recent_headers;
+        recent_headers.fill(0);
+        size_t recent_header_pos = 0;
+
+        std::vector<uint8_t> fix_ok(fix_buffer.size() / (size_t)d_cadu_size + 1);
+
+        last_normal_sync = time(NULL);
+
+        uint64_t hits_snapshot = 0;
+        time_t   hits_time = time(NULL);
+
+        auto emit_cadu = [&](uint8_t *cadu, bool from_fix, bool asm_ok = true)
+        {
+            if (d_cadu_size < 8)
+                return;
+
+            derand_ccsds(&cadu[4], d_cadu_size - 4);
+            rs.decode_interlaved(&cadu[4], true, 4, errors);
+
+            uint64_t key = 0;
+            for (int i = 0; i < 8; i++)
+                key = (key << 8) | cadu[4 + i];
+
+            if (from_fix)
+            {
+                bool duplicate = false;
+                for (size_t i = 0; i < recent_headers.size(); i++)
+                    if (recent_headers[i] == key) { duplicate = true; break; }
+
+                if (duplicate)
+                {
+                    uint64_t d = fix_duplicates.load();
+                    if (d != UINT64_MAX)
+                        fix_duplicates.store(d + 1);
+                    return;
+                }
+
+                uint64_t c = fixed_sync_count.load();
+                if (c != UINT64_MAX)
+                    fixed_sync_count.store(c + 1);
+
+                if (!asm_ok)
+                {
+                    uint64_t k = fix_coasted_count.load();
+                    if (k != UINT64_MAX)
+                        fix_coasted_count.store(k + 1);
+                }
+
+                last_fix_time = time(NULL);
+                fixing_active.store(true);
+            }
+
+            recent_headers[recent_header_pos] = key;
+            recent_header_pos = (recent_header_pos + 1) % recent_headers.size();
+
+            data_out.write((char *)cadu, d_cadu_size);
+
+            ccsds::ccsds_aos::VCDU vcdu = ccsds::ccsds_aos::parseVCDU(cadu);
+
+            if (vcdu.vcid == 9)
+            {
+                std::vector<ccsds::CCSDSPacket> ccsdsFrames = demuxer_vcid9.work(cadu);
+                for (ccsds::CCSDSPacket &pkt : ccsdsFrames)
+                    if (pkt.header.apid == 103 || pkt.header.apid == 104)
+                        avhrr_reader.work_metop(pkt);
+            }
+            else if (vcdu.vcid == 10)
+            {
+                std::vector<ccsds::CCSDSPacket> ccsdsFrames = demuxer_vcid10.work(cadu);
+                for (ccsds::CCSDSPacket &pkt : ccsdsFrames)
+                    if (pkt.header.apid == 150)
+                        iasi_reader_img.work(pkt);
+            }
+        };
 
         while (input_data_type == DATA_FILE ? !data_in.eof() : input_active.load())
         {
@@ -153,7 +244,6 @@ namespace metop
                 // ============ Normal decoding path ============
                 int frames = deframer.work(viterbi_out, num_samp, frame_buffer.data());
 
-                // ============ Fix state (after Viterbi, before Deframer NOSYNC) ============
                 int def_state = deframer.getState();
                 int vit_state = viterbi.getState();
 
@@ -162,92 +252,95 @@ namespace metop
                 if (frames > max_frames) frames = max_frames;
                 if (frames < 0) frames = 0;
 
-                // 1) Real sync resumed -> leave fix mode.
+                // 1) Real sync -> count it.
                 if (def_state == deframer.STATE_SYNCED && vit_state != 0)
                 {
                     if (consecutive_syncs != UINT64_MAX)
                         consecutive_syncs++;
                     last_sync_time = time(NULL);
-                    fixing_active.store(false);
                 }
 
-                // 2) If Viterbi is unlocked, there is nothing to fix.
+                // 2) Viterbi unlocked -> nothing can be fixed.
                 if (vit_state == 0)
                     fixing_active.store(false);
 
-                // 3) Fix: Viterbi is locked, the deframer is unsynced and this
-                //    block produced no frame. Scan the decoded *bit* stream for
-                //    the CCSDS ASM and copy one complete CADU.
-                if (use_fix && vit_state != 0
-                            && def_state == deframer.STATE_NOSYNC
-                            && frames == 0
-                            && d_cadu_size >= 4 && d_cadu_size <= 65536
-                            && (int)frame_buffer.size() >= d_cadu_size)
+                for (int i = 0; i < frames; i++)
+                    emit_cadu(&frame_buffer[(size_t)i * d_cadu_size], false);
+
+                // 3) Fix path. It does not touch the deframer at all: it
+                //    looks for ASMs in the raw Viterbi bits, locks after N
+                //    consecutive ones and then injects a CADU at every
+                //    predicted ASM position (coasting), so Reed-Solomon keeps
+                //    decoding through the gaps. Injection happens only while
+                //    the main deframer is NOSYNC: normal decoding is untouched.
+                const time_t now = time(NULL);
+
+                if (use_fix)
                 {
-                    const int total_bits = std::min(num_samp, BUFFER_SIZE * 2);
-                    const int cadu_bits  = d_cadu_size * 8;
-                    uint32_t  window     = 0;
-                    int       found_bit  = -1;
-                    bool      found_inv  = false;
-
-                    if (cadu_bits > 0 && total_bits >= cadu_bits + 32)
+                    // "Main decoder is not unsynced" keeps the timeout clock
+                    // alive: only a hard NOSYNC counts against it.
+                    if (def_state != deframer.STATE_NOSYNC)
                     {
-                        for (int b = 0; b < total_bits; b++)
-                        {
-                            // viterbi_out is one byte per bit (0 or 1), not packed.
-                            int bit = viterbi_out[b] ? 1 : 0;
-                            window = (window << 1) | (uint32_t)bit;
-                            if (b >= 31 && (window == CCSDS_SYNC_WORD ||
-                                            window == (CCSDS_SYNC_WORD ^ 0xFFFFFFFFu)))
-                            {
-                                int start_bit = b - 31;
-                                if (total_bits - start_bit >= cadu_bits)
-                                {
-                                    found_bit = start_bit;
-                                    found_inv = (window != CCSDS_SYNC_WORD);
-                                    break;
-                                }
-                            }
-                        }
+                        last_normal_sync = now;
+                        fix_suspended = false;
+                    }
+                    else if (d_fix_timeout > 0 && now - last_normal_sync > d_fix_timeout)
+                    {
+                        // Main decoder unsynced for too long: stop injecting.
+                        fix_suspended = true;
+                        fix_framer.reset();
                     }
 
-                    if (found_bit >= 0)
+                    if (vit_state != 0 && !fix_suspended)
                     {
-                        // Same layout as BPSK_CCSDS_Deframer::reset_frame(): the
-                        // output CADU always starts with the normal ASM, then the
-                        // data bits follow (inverted back if the ASM was inverted).
-                        std::memset(frame_buffer.data(), 0, d_cadu_size);
-                        frame_buffer[0] = (uint8_t)(CCSDS_SYNC_WORD >> 24);
-                        frame_buffer[1] = (uint8_t)(CCSDS_SYNC_WORD >> 16);
-                        frame_buffer[2] = (uint8_t)(CCSDS_SYNC_WORD >> 8);
-                        frame_buffer[3] = (uint8_t)(CCSDS_SYNC_WORD >> 0);
+                        const int max_fix = (int)(fix_buffer.size() / d_cadu_size);
+                        int nfix = fix_framer.work(viterbi_out, num_samp, fix_buffer.data(),
+                                                   max_fix, fix_ok.data());
+                        fix_asm_best.store(fix_framer.lastBlockBestDistance());
+                        fix_asm_hits.store(fix_framer.asmHits());
+                        fix_lock_progress.store(fix_framer.locked() ? d_fix_lock_syncs
+                                                                    : fix_framer.consecutive());
 
-                        for (int i = 32; i < cadu_bits; i++)
+                        if (def_state == deframer.STATE_NOSYNC)
                         {
-                            int src = found_bit + i;
-                            int bit = (viterbi_out[src] ? 1 : 0) ^ (found_inv ? 1 : 0);
-                            if (bit)
-                                frame_buffer[i >> 3] |= (uint8_t)(1u << (7 - (i & 7)));
+                            for (int i = 0; i < nfix && i < max_fix; i++)
+                                emit_cadu(&fix_buffer[(size_t)i * d_cadu_size], true, fix_ok[i] != 0);
                         }
-
-                        frames         = 1;
-                        last_fix_time  = time(NULL);
-                        fixing_active.store(true);
-                        noSyncsRuns    = 0; // keep Viterbi locked while fixing
-
-                        uint64_t c = fixed_sync_count.load();
-                        if (c != UINT64_MAX)
-                            fixed_sync_count.store(c + 1);
                     }
+                    else
+                    {
+                        fix_framer.reset();
+                        fix_asm_best.store(32);
+                        fix_asm_hits.store(0);
+                        fix_lock_progress.store(0);
+                    }
+                }
+                else
+                {
+                    fix_framer.reset();
+                    fix_asm_best.store(32);
+                    fix_asm_hits.store(0);
+                    fix_lock_progress.store(0);
                 }
 
                 // Drop the visual FIX state if no fixed frame arrived for a while.
-                if (fixing_active.load() && last_fix_time != 0 &&
-                    time(NULL) - last_fix_time > 2)
+                if (fixing_active.load() && last_fix_time != 0 && now - last_fix_time > 2)
                     fixing_active.store(false);
-                // ====================================================================
-                // Reset Viterbi after 10 unsynced blocks (unless fixing keeps it alive).
-                if (deframer.getState() == deframer.STATE_NOSYNC && !fixing_active.load())
+
+                // 4) UI state, so "why is it IDLE" is visible at a glance.
+                int ui_state;
+                if (!use_fix)                                ui_state = FIX_OFF;
+                else if (vit_state == 0)                     ui_state = FIX_WAIT_VITERBI;
+                else if (fix_suspended)                      ui_state = FIX_SUSPENDED;
+                else if (def_state == deframer.STATE_SYNCED) ui_state = FIX_NORMAL_SYNC;
+                else if (fix_framer.locked())                ui_state = FIX_ACTIVE;
+                else                                         ui_state = FIX_LOCKING;
+                fix_ui_state.store(ui_state);
+
+                // Reset Viterbi after 10 unsynced blocks, but never while the
+                // fix path is holding the stream: it needs a stable bit phase.
+                bool fix_holding = use_fix && !fix_suspended && fix_framer.locked();
+                if (deframer.getState() == deframer.STATE_NOSYNC && !fix_holding)
                 {
                     noSyncsRuns++;
                     if (noSyncsRuns >= 10) { viterbi.reset(); noSyncsRuns = 0; }
@@ -257,29 +350,23 @@ namespace metop
                     noSyncsRuns = 0;
                 }
 
-                for (int i = 0; i < frames; i++)
+                // Fake-lock recovery: Viterbi says SYNCED but no ASM has been
+                // seen for seconds while trying to lock (wrong phase or wrong
+                // puncturing shift). Force a re-acquisition.
+                if (use_fix && vit_state != 0 && !fix_framer.locked() &&
+                    def_state != deframer.STATE_SYNCED)
                 {
-                    uint8_t *cadu = &frame_buffer[i * d_cadu_size];
-
-                    derand_ccsds(&cadu[4], d_cadu_size - 4);
-                    rs.decode_interlaved(&cadu[4], true, 4, errors);
-                    data_out.write((char *)cadu, d_cadu_size);
-
-                    ccsds::ccsds_aos::VCDU vcdu = ccsds::ccsds_aos::parseVCDU(cadu);
-
-                    if (vcdu.vcid == 9)
+                    uint64_t hits = fix_asm_hits.load();
+                    if (hits != hits_snapshot)
                     {
-                        std::vector<ccsds::CCSDSPacket> ccsdsFrames = demuxer_vcid9.work(cadu);
-                        for (ccsds::CCSDSPacket &pkt : ccsdsFrames)
-                            if (pkt.header.apid == 103 || pkt.header.apid == 104)
-                                avhrr_reader.work_metop(pkt);
+                        hits_snapshot = hits;
+                        hits_time = now;
                     }
-                    else if (vcdu.vcid == 10)
+                    else if (now - hits_time > 5)
                     {
-                        std::vector<ccsds::CCSDSPacket> ccsdsFrames = demuxer_vcid10.work(cadu);
-                        for (ccsds::CCSDSPacket &pkt : ccsdsFrames)
-                            if (pkt.header.apid == 150)
-                                iasi_reader_img.work(pkt);
+                        hits_time = now;
+                        viterbi.reset();
+                        fix_framer.reset();
                     }
                 }
             }
@@ -307,6 +394,7 @@ namespace metop
                 else                                                    deframer_state = "SYNCED";
 
                 logger->info("Progress " + std::to_string(round(((double)progress / (double)filesize) * 1000.0) / 10.0) + "%, Viterbi : " + viterbi_state + " BER : " + std::to_string(viterbi.ber()) + ", Deframer : " + deframer_state +
+                             ", Fixed : " + format_count(fixed_sync_count.load()) +
                              ", AVHRR : " + std::to_string(avhrr_reader.lines) + " lines" +
                              ", IASI-IMG : " + std::to_string(iasi_reader_img.lines * 64) + " lines");
             }
@@ -433,10 +521,21 @@ namespace metop
                 ImGui::SameLine();
                 if (use_fix) ImGui::TextColored(style::theme.green, "Enabled");
                 else         ImGui::TextColored(style::theme.red,   "Disabled");
+                ImGui::SameLine();
+                ImGui::Text(" (ASM tol %d bit)", d_fix_asm_errors);
 
-                // This window shows the real, pre-fix deframer state. The main
-                // decoder window shows the effective (post-fix) state instead.
-                ImGui::Text("Deframer : ");
+                // Real, pre-fix states. The main decoder window shows the
+                // effective (post-fix) state instead.
+                ImGui::Text("Viterbi : ");
+                ImGui::SameLine();
+                if (viterbi.getState() == 0)
+                    ImGui::TextColored(style::theme.red, "NOSYNC");
+                else
+                    ImGui::TextColored(style::theme.green, "SYNCED");
+                ImGui::SameLine();
+                ImGui::Text(" BER %.3f", viterbi.ber());
+
+                ImGui::Text("Deframer: ");
                 ImGui::SameLine();
                 if (viterbi.getState() == 0)
                     ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "NOSYNC");
@@ -447,18 +546,44 @@ namespace metop
                 else
                     ImGui::TextColored(style::theme.green, "SYNCED");
 
-                ImGui::Text("Fixing  : ");
+                ImGui::Text("Fix     : ");
                 ImGui::SameLine();
-                if (!use_fix)
-                    ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "-");
-                else if (fixing_active.load())
-                    ImGui::TextColored(style::theme.green, "ACTIVE");
-                else
-                    ImGui::TextColored(style::theme.orange, "IDLE");
+                switch (fix_ui_state.load())
+                {
+                case FIX_OFF:
+                    ImGui::TextColored(ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled), "DISABLED");
+                    break;
+                case FIX_WAIT_VITERBI:
+                    ImGui::TextColored(style::theme.red, "WAIT VITERBI");
+                    break;
+                case FIX_NORMAL_SYNC:
+                    ImGui::TextColored(style::theme.green, "NORMAL SYNC");
+                    break;
+                case FIX_SUSPENDED:
+                    ImGui::TextColored(style::theme.red, "STOPPED (%ds no sync)", d_fix_timeout);
+                    break;
+                case FIX_ACTIVE:
+                    ImGui::TextColored(style::theme.green, "ACTIVE (coasting)");
+                    break;
+                default:
+                    ImGui::TextColored(style::theme.orange, "LOCKING %d/%d",
+                                       fix_lock_progress.load(), d_fix_lock_syncs);
+                    break;
+                }
 
-                ImGui::Text("Fixed syncs : %s", format_count(fixed_sync_count.load()).c_str());
+                ImGui::Text("ASM best: %d/32  hits %s", fix_asm_best.load(),
+                            format_count(fix_asm_hits.load()).c_str());
+                ImGui::Text("Fixed   : %s  (coast %s)", format_count(fixed_sync_count.load()).c_str(),
+                            format_count(fix_coasted_count.load()).c_str());
                 ImGui::Text("Normal syncs: %s", format_count(consecutive_syncs).c_str());
                 ImGui::Text("CADU sz : %d", d_cadu_size);
+
+                if (use_fix && fix_ui_state.load() == FIX_LOCKING && fix_asm_hits.load() == 0)
+                {
+                    ImGui::Separator();
+                    ImGui::TextColored(style::theme.red, "No ASM in the bit stream.");
+                    ImGui::TextWrapped("Viterbi lock is fake, or demod / symbol rate is wrong.");
+                }
 
                 ImGui::Separator();
                 ImGui::TextColored(style::theme.green, "AVHRR    : %d lines", avhrr_reader.lines);
@@ -475,7 +600,8 @@ namespace metop
 
     std::vector<std::string> MetOpAHRPTDecoderModule::getParameters()
     {
-        return {"viterbi_outsync_after", "viterbi_ber_thresold", "use_fix", "cadu_size"};
+        return {"viterbi_outsync_after", "viterbi_ber_thresold", "use_fix", "fix_asm_errors",
+                "fix_lock_syncs", "fix_timeout", "cadu_size"};
     }
 
     std::shared_ptr<ProcessingModule> MetOpAHRPTDecoderModule::getInstance(std::string input_file, std::string output_file_hint, nlohmann::json parameters)
