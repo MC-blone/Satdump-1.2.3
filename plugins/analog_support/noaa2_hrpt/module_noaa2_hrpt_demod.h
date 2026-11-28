@@ -26,8 +26,9 @@ namespace noaa2_hrpt
 
         bool save_wav = false;
         bool save_audio = false;
-        bool play_audio = false;
+        bool play_audio = true;
         float audio_volume = 1.0f;
+        double audio_phase = 0.0;
         std::shared_ptr<audio::AudioSink> audio_sink;
 
         long audio_samplerate = 120000;

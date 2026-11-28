@@ -9,6 +9,8 @@
 #include <mutex>
 #include <vector>
 #include <string>
+#include <memory>
+#include <utility>
 #include <cstdint>
 
 namespace fengyun4
@@ -81,11 +83,10 @@ namespace fengyun4
             struct SyncResult { size_t new_start; int preamble_bin; double cfo; };
             SyncResult sync(const std::vector<complex_t>& buf, size_t start);
             
-            std::vector<double> dynamic_compensation(const std::vector<uint16_t>& data, double cfo);
-            std::vector<uint16_t> gray_coding(const std::vector<double>& data);
+            std::vector<double> dynamic_compensation(const std::vector<uint16_t>& data, double cfo, bool ldro_mode);
+            std::vector<uint16_t> gray_coding(const std::vector<double>& data, bool reduced);
             std::vector<uint16_t> diag_deinterleave(const std::vector<uint16_t>& syms, int ppm);
             std::vector<uint8_t> hamming_decode(std::vector<uint16_t> codewords, int rdd);
-            int calc_sym_num(bool has_header, int payload_len, int cr, bool enable_crc, int sf, bool ldro);
 
             void emit_payload(const uint8_t *data, int len);
             void reset_sync_state();

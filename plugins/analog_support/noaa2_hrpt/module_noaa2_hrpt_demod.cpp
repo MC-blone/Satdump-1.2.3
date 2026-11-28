@@ -1,6 +1,7 @@
 #include "module_noaa2_hrpt_demod.h"
 #include "common/dsp/filter/firdes.h"
 #include "core/config.h"
+#include "core/style.h"
 #include "logger.h"
 #include "imgui/imgui.h"
 #include <volk/volk.h>
@@ -21,11 +22,11 @@ namespace noaa2_hrpt
         if (parameters.count("audio_samplerate") > 0)
             audio_samplerate = parameters["audio_samplerate"].get<long>();
 
-        // 放宽 SPS 范围：不触发基类强制重采样（参考 generic_analog_demod）
+        // Keep the base class from forcing a resample (as generic_analog_demod does).
         MIN_SPS = 0.5f;
         MAX_SPS = 1e9f;
 
-        // d_symbolrate 兜底为 d_samplerate，让 input_sps = 1.0，不会 <1 抛异常
+        // Fall back to d_samplerate so input_sps = 1.0 and does not throw.
         if (parameters.count("symbolrate") > 0)
             d_symbolrate = parameters["symbolrate"].get<int>();
         else
@@ -37,22 +38,21 @@ namespace noaa2_hrpt
         constellation.d_hscale = 1.0f;
         constellation.d_vscale = 0.5f;
 
-        play_audio = satdump::config::main_cfg["user_interface"]["play_audio"]["value"].get<bool>();
+        play_audio = true; // playback is on by default; the UI button mutes it
     }
 
     NOAA2HRPTDemodModule::~NOAA2HRPTDemodModule() {}
 
     void NOAA2HRPTDemodModule::init()
     {
-        // 建好基类的文件源/AGC/FFT 链。
-        // MIN_SPS=0.5, MAX_SPS=1e9 → 只要 d_samplerate>=1Msps，input_sps=1.0 在范围内 → 不重采样
-        // agc->output_stream 采样率 = d_samplerate（原始输入采样率）
+        // Build the base class file source / AGC / FFT chain.  MIN_SPS/MAX_SPS are
+        // wide enough that the input is not resampled; agc keeps the input rate.
         BaseDemodModule::initb();
 
         double subcarrier = 99000.0;
         double bw = 200000.0;
 
-        // 99 kHz 副载波带通（对应 Python StreamBandpass(fs, 200000, 99000)）
+        // 99 kHz subcarrier band-pass (200 kHz wide).
         filt1 = std::make_shared<dsp::FIRBlock<complex_t>>(
             agc->output_stream,
             dsp::firdes::band_pass(1.0, (double)d_samplerate,
@@ -60,24 +60,24 @@ namespace noaa2_hrpt
                                    subcarrier + bw / 2.0,
                                    10000.0));
 
-        // 第一次 FM 解调（对应 StreamFMDemod）
+        // First FM demodulation.
         fm1 = std::make_shared<dsp::QuadratureDemodBlock>(filt1->output_stream, 2.0f / float(M_PI));
 
-        // real → complex
+        // real -> complex
         rtc = std::make_shared<dsp::RealToComplexBlock>(fm1->output_stream);
 
-        // 移频到 0（对应 StreamFreqShift(-99000, fs)）
+        // Shift the subcarrier to 0 Hz.
         fsh = std::make_shared<dsp::FreqShiftBlock>(rtc->output_stream, (double)d_samplerate, -subcarrier);
 
-        // 40 kHz 低通（对应 StreamBandpass(fs, 80000, 0)）
+        // 40 kHz low-pass.
         filt_lp = std::make_shared<dsp::FIRBlock<complex_t>>(
             fsh->output_stream,
             dsp::firdes::low_pass(1.0, (double)d_samplerate, 40000.0, 10000.0));
 
-        // 第二次 FM 解调
+        // Second FM demodulation.
         fm2 = std::make_shared<dsp::QuadratureDemodBlock>(filt_lp->output_stream, 2.0f / float(M_PI));
 
-        // 最后一步：重采样到 audio_samplerate（对应 StreamResampler）
+        // Resample to the requested audio rate.
         unsigned g = std::gcd((unsigned)audio_samplerate, (unsigned)d_samplerate);
         rsp = std::make_shared<dsp::RationalResamplerBlock<float>>(
             fm2->output_stream,
@@ -166,15 +166,24 @@ namespace noaa2_hrpt
                 audio_out.write(reinterpret_cast<const char *>(output_u8_buffer.data()), dat_size);
             }
 
-            // 实时播放（用独立缓冲，不污染 wav/fifo）
+            // Live playback only. The WAV file, _audio.u8 dump and FIFO output
+            // above stay untouched, so saving/decoding is unchanged.
             if (enable_audio && play_audio && audio_volume > 0.0f)
             {
                 static thread_local std::vector<int16_t> play_buf;
                 if ((int)play_buf.size() < dat_size)
                     play_buf.resize(dat_size);
+
+                const double playback_shift_hz = 2400.0;
+                const double phase_inc = 2.0 * M_PI * playback_shift_hz / (double)audio_samplerate;
                 for (int i = 0; i < dat_size; i++)
                 {
-                    int32_t v = (int32_t)(output_wav_buffer[i] * audio_volume);
+                    double carrier = std::cos(audio_phase);
+                    audio_phase += phase_inc;
+                    if (audio_phase >= 2.0 * M_PI)
+                        audio_phase -= 2.0 * M_PI;
+
+                    int32_t v = (int32_t)(output_wav_buffer[i] * audio_volume * carrier);
                     play_buf[i] = (int16_t)std::clamp(v, -32768, 32767);
                 }
                 audio_sink->push_samples(play_buf.data(), dat_size);
@@ -253,6 +262,14 @@ namespace noaa2_hrpt
 
             if (enable_audio)
             {
+                const bool on = play_audio;
+                ImGui::PushStyleColor(ImGuiCol_Text, on ? style::theme.green.Value : style::theme.red.Value);
+                if (ImGui::Button(on ? u8"\uF028##noaa2audio" : u8"\uF026##noaa2audio"))
+                    play_audio = !play_audio;
+                ImGui::PopStyleColor();
+                ImGui::SameLine();
+                ImGui::TextUnformatted(on ? "Audio On (2400 Hz up)" : "Audio Muted");
+
                 ImGui::SetNextItemWidth(150 * ui_scale);
                 ImGui::SliderFloat("Volume", &audio_volume, 0.0f, 2.0f, "%.2fx");
             }

@@ -12,34 +12,42 @@ namespace noaa2_hrpt
     class NOAA2HRPTDecoderModule : public ProcessingModule
     {
     protected:
-        // 预览纹理固定尺寸（防止内存随 line_cnt 增长失控）
-        static constexpr int MAX_PREVIEW_W = 2048;
-        static constexpr int MAX_PREVIEW_H = 4000;
+        // Fixed preview texture.  It never grows with the image; new lines are
+        // converted incrementally and the texture is uploaded at a throttled rate.
+        static constexpr int MAX_PREVIEW_W = 1024;
+        static constexpr int MAX_PREVIEW_H = 2048;
 
         std::atomic<uint64_t> filesize;
         std::atomic<uint64_t> progress;
 
         int samples_per_line = 13107;
+        int line_width = 26214; // decoded samples per line (2 * samples_per_line)
         int line_cnt = 0;
 
-        // 原始全分辨率数据，仅用于最终保存
+        // Full resolution data, only used for the final files.
         std::vector<uint8_t> full_imagebuf;
         std::vector<uint8_t> current_line;
         std::mutex img_mtx;
 
         instrument_status_t decode_status = DECODING;
-        bool has_to_update = false;
+        std::atomic<bool> preview_dirty{false};
 
-        // 预览纹理（固定 MAX_PREVIEW_W × MAX_PREVIEW_H）
+        // Preview texture (fixed MAX_PREVIEW_W x MAX_PREVIEW_H)
         unsigned int textureID = 0;
         uint32_t *textureBuffer = nullptr;
         int preview_w = 0;
         int preview_h = 0;
+        int preview_vstep = 1;
+        int rendered_lines = 0;
+        int preview_vmin = 0;
+        int preview_vmax = 255;
+        bool texture_dirty = false;
+        double last_texture_upload = -1.0;
 
         float zoom = 1.0f;
         float aspect_ratio = 1.0f;
 
-        void update_preview();
+        void update_preview(bool force);
         void apply_stretch_and_save(const std::vector<uint8_t>& raw_data, int w, int h,
                                     float p_low, float p_high, const std::string& filename);
 

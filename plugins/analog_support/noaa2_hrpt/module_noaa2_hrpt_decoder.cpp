@@ -20,8 +20,9 @@ namespace noaa2_hrpt
     {
         if (parameters.contains("samples_per_line")) samples_per_line = parameters["samples_per_line"].get<int>();
         if (samples_per_line < 1) samples_per_line = 13107;
-        full_imagebuf.reserve((size_t)samples_per_line * 5000);
-        current_line.reserve(samples_per_line * 2);
+        line_width = samples_per_line * 2;
+        full_imagebuf.reserve((size_t)line_width * 2048);
+        current_line.reserve(line_width);
         filesize = 0;
         progress = 0;
     }
@@ -31,62 +32,101 @@ namespace noaa2_hrpt
         if (textureID != 0) deleteImageTexture(textureID);
     }
 
-    // 关键改动：
-    // 1) 纹理固定 MAX_PREVIEW_W × MAX_PREVIEW_H，一次分配，永不重分配
-    // 2) min/max 用采样估算（行抽样 + 列抽样），避免每次扫全图
-    // 3) 只更新有效区域 [0, preview_h) × [0, preview_w)
-    void NOAA2HRPTDecoderModule::update_preview() {
+    // The preview is built incrementally: only newly decoded lines are converted
+    // and only the preview texture is refreshed, never the full-resolution image.
+    void NOAA2HRPTDecoderModule::update_preview(bool force)
+    {
         std::lock_guard<std::mutex> lock(img_mtx);
-        if (line_cnt <= 0 || full_imagebuf.empty()) return;
+        if (line_cnt <= 0 || line_width <= 0 || full_imagebuf.empty() || textureBuffer == nullptr)
+            return;
 
-        preview_w = std::min(samples_per_line, MAX_PREVIEW_W);
-        preview_h = std::min(line_cnt, MAX_PREVIEW_H);
-        if (preview_w <= 0 || preview_h <= 0) return;
+        // The saved image is resized from line_width to samples_per_line, i.e.
+        // two input samples per output pixel. Preview the same geometry so the
+        // live image is not horizontally stretched.
+        const int preview_cols = std::max(1, line_width / 2);
+        preview_w = std::min(preview_cols, MAX_PREVIEW_W);
+        if (preview_w <= 0)
+            return;
 
-        aspect_ratio = (float)samples_per_line / (float)line_cnt;
+        // Keep at most MAX_PREVIEW_H rows. Once the image is taller, decimate
+        // vertically by a power of two instead of scrolling/copying every row.
+        int vstep = 1;
+        while ((int64_t)line_cnt > (int64_t)MAX_PREVIEW_H * vstep)
+            vstep <<= 1;
 
-        // 一次性分配固定尺寸纹理
-        if (textureBuffer == nullptr) {
-            textureBuffer = new uint32_t[(size_t)MAX_PREVIEW_W * MAX_PREVIEW_H];
-            for (size_t i = 0; i < (size_t)MAX_PREVIEW_W * MAX_PREVIEW_H; ++i)
-                textureBuffer[i] = 0xFF000000u;
-            textureID = makeImageTexture();
+        bool rebuild = force || vstep != preview_vstep || rendered_lines == 0;
+        if (rebuild)
+        {
+            preview_vstep = vstep;
+            rendered_lines = 0;
         }
 
-        // 采样估算 min/max（避免扫 2.6 亿像素）
-        int vmin = 255, vmax = 0;
-        int row_step = std::max(1, line_cnt / 512);
-        int col_step = std::max(1, samples_per_line / 32);
-        for (int y = 0; y < line_cnt; y += row_step) {
-            const uint8_t *row = &full_imagebuf[(size_t)y * samples_per_line];
-            for (int x = 0; x < samples_per_line; x += col_step) {
-                uint8_t v = row[x];
-                if (v < vmin) vmin = v;
-                if (v > vmax) vmax = v;
+        preview_h = (int)std::min<int64_t>(((int64_t)line_cnt + vstep - 1) / vstep, MAX_PREVIEW_H);
+        if (preview_h <= 0)
+            return;
+
+        aspect_ratio = (float)preview_cols / (float)std::max(1, line_cnt);
+
+        // Recompute the (sampled) stretch range only on a full rebuild, so old
+        // and new rows keep a consistent brightness while decoding live.
+        if (rebuild)
+        {
+            int vmin = 255, vmax = 0;
+            int row_step = std::max(1, line_cnt / 512);
+            int col_step = std::max(1, line_width / 64);
+            for (int y = 0; y < line_cnt; y += row_step)
+            {
+                const uint8_t *row = &full_imagebuf[(size_t)y * line_width];
+                for (int x = 0; x < line_width; x += col_step)
+                {
+                    uint8_t v = row[x];
+                    if (v < vmin) vmin = v;
+                    if (v > vmax) vmax = v;
+                }
             }
+            if (vmax <= vmin) vmax = vmin + 1;
+            preview_vmin = vmin;
+            preview_vmax = vmax;
         }
-        if (vmax == vmin) vmax = vmin + 1;
 
-        // 采样填充预览（从 full_imagebuf 按比例取点）
         const uint32_t alpha = 255u << 24;
-        for (int py = 0; py < preview_h; ++py) {
-            int sy = (int)((int64_t)py * line_cnt / preview_h);
-            const uint8_t *row = &full_imagebuf[(size_t)sy * samples_per_line];
+        const int range = preview_vmax - preview_vmin;
+        bool changed = rebuild;
+
+        for (int y = rebuild ? 0 : rendered_lines; y < line_cnt; ++y)
+        {
+            int py = y / vstep;
+            if (py >= MAX_PREVIEW_H)
+                break;
+            // In decimated mode only one line per output row is needed, but make
+            // sure the newest partial row is filled too.
+            if (vstep > 1 && (y % vstep) != 0 && y != line_cnt - 1)
+                continue;
+
+            const uint8_t *row = &full_imagebuf[(size_t)y * line_width];
             uint32_t *dst = &textureBuffer[(size_t)py * MAX_PREVIEW_W];
-            for (int px = 0; px < preview_w; ++px) {
-                int sx = (int)((int64_t)px * samples_per_line / preview_w);
-                uint8_t stretched = (uint8_t)(((int)row[sx] - vmin) * 255 / (vmax - vmin));
-                dst[px] = alpha | ((uint32_t)stretched << 16) | ((uint32_t)stretched << 8) | stretched;
+            for (int px = 0; px < preview_w; ++px)
+            {
+                int sx = (int)((int64_t)px * preview_cols / preview_w) * 2;
+                int v = ((int)row[sx] + (int)row[sx + 1] + 1) / 2;
+                int stretched = (v - preview_vmin) * 255 / range;
+                if (stretched < 0) stretched = 0;
+                if (stretched > 255) stretched = 255;
+                dst[px] = alpha | ((uint32_t)stretched << 16) |
+                          ((uint32_t)stretched << 8) | (uint32_t)stretched;
             }
+            changed = true;
         }
 
-        updateImageTexture(textureID, textureBuffer, MAX_PREVIEW_W, MAX_PREVIEW_H);
-        has_to_update = false;
+        rendered_lines = line_cnt;
+        if (changed)
+            texture_dirty = true;
     }
 
     void NOAA2HRPTDecoderModule::apply_stretch_and_save(const std::vector<uint8_t>& raw_data, int w, int h, float p_low, float p_high, const std::string& filename) {
-        // 性能优化：用采样估算百分位，避免对 2.6 亿像素做全排序（原实现 30s~3min）
-        // 目标 ~100 万采样点，排序 < 1s，百分位精度足够（像素值仅 256 种）
+        // Estimate the percentiles from a sample instead of sorting every pixel
+        // (the original full sort took tens of seconds on a phone).
+        // About one million samples is enough for 8-bit data.
         const size_t TARGET_SAMPLES = 1000000;
         size_t step = std::max<size_t>(1, raw_data.size() / TARGET_SAMPLES);
 
@@ -110,7 +150,7 @@ namespace noaa2_hrpt
         logger->debug("Stretch [%s]: raw=%zu, sample=%zu, step=%zu, pmin=%d, pmax=%d",
                       filename.c_str(), raw_data.size(), sample.size(), step, pmin, pmax);
 
-        // 全量 stretch（O(N) 线性，非瓶颈）
+        // Full linear stretch (O(N), not a bottleneck).
         std::vector<uint8_t> stretched(raw_data.size());
         for (size_t i = 0; i < raw_data.size(); ++i) {
             stretched[i] = (uint8_t)std::clamp((raw_data[i] - pmin) * 255 / (pmax - pmin), 0, 255);
@@ -136,7 +176,7 @@ namespace noaa2_hrpt
 
         std::ifstream in;
         bool is_u8 = false;
-        int sp_out = samples_per_line * 2; // 120kHz 下的一行像素数
+        const int sp_out = line_width; // decoded samples per image line
 
         if (input_data_type == DATA_FILE) {
             in.open(d_input_file, std::ios::binary);
@@ -152,7 +192,6 @@ namespace noaa2_hrpt
 
         std::vector<uint8_t> raw(65536);
         time_t last_log = 0;
-        int last_preview_line = 0;
 
         while (input_data_type == DATA_FILE ? (bool)in : input_active.load()) {
             size_t bytes_read = 0;
@@ -193,11 +232,7 @@ namespace noaa2_hrpt
                 }
             }
 
-            if (line_cnt - last_preview_line >= 10) {
-                update_preview();
-                last_preview_line = line_cnt;
-                has_to_update = true;
-            }
+            preview_dirty.store(true);
 
             time_t now = time(nullptr);
             if (now != last_log && now % 5 == 0) {
@@ -220,8 +255,7 @@ namespace noaa2_hrpt
         }
 
         if (line_cnt > 0) {
-            update_preview();
-            has_to_update = true;
+            preview_dirty.store(true);
             decode_status = SAVING;
 
             time_t now = time(nullptr);
@@ -255,15 +289,27 @@ namespace noaa2_hrpt
     void NOAA2HRPTDecoderModule::drawUI(bool window) {
         ImGui::Begin("NOAA-2 HRPT Decoder", nullptr, window ? 0 : NOWINDOW_FLAGS);
 
-        if (textureID == 0) {
-            textureID = makeImageTexture();
+        if (textureBuffer == nullptr || textureID == 0)
+        {
             textureBuffer = new uint32_t[(size_t)MAX_PREVIEW_W * MAX_PREVIEW_H];
             for (size_t i = 0; i < (size_t)MAX_PREVIEW_W * MAX_PREVIEW_H; ++i)
                 textureBuffer[i] = 0xFF000000u;
+            textureID = makeImageTexture();
             updateImageTexture(textureID, textureBuffer, MAX_PREVIEW_W, MAX_PREVIEW_H);
         }
 
-        if (has_to_update) update_preview();
+        if (preview_dirty.exchange(false))
+            update_preview(false);
+
+        // Full texture uploads are expensive on phones. Batch them to a few Hz;
+        // the CPU work above only touches the newly decoded rows.
+        double now = ImGui::GetTime();
+        if (texture_dirty && (last_texture_upload < 0.0 || now - last_texture_upload >= 0.25))
+        {
+            updateImageTexture(textureID, textureBuffer, MAX_PREVIEW_W, MAX_PREVIEW_H);
+            texture_dirty = false;
+            last_texture_upload = now;
+        }
 
         float avail_width = std::max(100.0f, ImGui::GetContentRegionAvail().x - 100 * ui_scale);
         float avail_height = 300 * ui_scale;
@@ -278,7 +324,7 @@ namespace noaa2_hrpt
         }
 
         if (textureID != 0 && textureBuffer != nullptr && preview_w > 0 && preview_h > 0) {
-            // 只用纹理有效区域（UV 裁剪到 preview_w × preview_h）
+            // Show only the valid part of the fixed-size texture.
             ImVec2 uv0(0.0f, 0.0f);
             ImVec2 uv1((float)preview_w / (float)MAX_PREVIEW_W,
                        (float)preview_h / (float)MAX_PREVIEW_H);

@@ -48,7 +48,7 @@ namespace fengyun4
             return crc;
         }
 
-        // 完全复现 Python 的 calc_crc(payload)，包含 0/1/2 长度特殊处理
+        // Semtech-compatible CRC over payload[:-2], masked by the last two bytes.
         static std::pair<uint8_t, uint8_t> calc_crc(const std::vector<uint8_t>& data)
         {
             if (data.empty())
@@ -361,7 +361,7 @@ namespace fengyun4
             return {new_start, pre_bin, cfo};
         }
 
-        std::vector<double> LoRaDemodModule::dynamic_compensation(const std::vector<uint16_t>& data, double cfo)
+        std::vector<double> LoRaDemodModule::dynamic_compensation(const std::vector<uint16_t>& data, double cfo, bool ldro_mode)
         {
             int n = (int)data.size();
             int mod = 1 << sf;
@@ -374,7 +374,7 @@ namespace fengyun4
                 if (v < 0) v += mod;
                 symbols[i] = v;
             }
-            if (ldro) {
+            if (ldro_mode) {
                 double bin_offset = 0.0, v_last = 1.0, modulus = 4.0;
                 for (int i = 0; i < n; ++i) {
                     double v = symbols[i];
@@ -391,23 +391,30 @@ namespace fengyun4
             return symbols;
         }
 
-        std::vector<uint16_t> LoRaDemodModule::gray_coding(const std::vector<double>& data)
+        std::vector<uint16_t> LoRaDemodModule::gray_coding(const std::vector<double>& data, bool reduced)
         {
             int n = (int)data.size();
             int mod = 1 << sf;
             std::vector<uint16_t> r(n);
-            int head = std::min(8, n);
-            for (int i = 0; i < head; ++i) r[i] = (uint16_t)std::floor(data[i] / 4.0);
-            if (ldro) {
-                for (int i = 8; i < n; ++i) r[i] = (uint16_t)std::floor(data[i] / 4.0);
-            } else {
-                for (int i = 8; i < n; ++i) {
-                    double v = std::fmod(data[i] - 1.0, (double)mod);
-                    if (v < 0) v += mod;
-                    r[i] = (uint16_t)std::round(v);
-                }
+
+            for (int i = 0; i < n; ++i) {
+                // The transmitter applies a +1 rotation before the gray mapping
+                // (see gr-lora_sdr gray_demap).  Undo it here, then optionally
+                // reduce the symbol set (header / LDRO use SF-2 bits).
+                double v = std::fmod(data[i] - 1.0, (double)mod);
+                if (v < 0) v += mod;
+
+                if (reduced)
+                    v = std::floor(v / 4.0);
+                else
+                    v = std::round(v);
+
+                v = std::fmod(v, (double)mod);
+                if (v < 0) v += mod;
+
+                uint16_t g = (uint16_t)v;
+                r[i] = (uint16_t)((g >> 1) ^ g);
             }
-            for (int i = 0; i < n; ++i) r[i] = (uint16_t)((r[i] >> 1) ^ r[i]);
             return r;
         }
 
@@ -453,17 +460,6 @@ namespace fengyun4
             std::vector<uint8_t> out(n);
             for (int i = 0; i < n; ++i) out[i] = (uint8_t)(codewords[i] & 0xf);
             return out;
-        }
-
-        int LoRaDemodModule::calc_sym_num(bool has_header, int payload_len, int cr, bool enable_crc, int sf, bool ldro)
-        {
-            int total = 2 * payload_len - sf + 7;
-            if (enable_crc) total += 4;
-            if (!has_header) total -= 5;
-            int per_sym = sf;
-            if (ldro) per_sym -= 2;
-            int result = (int)std::ceil((double)total / (double)per_sym) * (cr + 4);
-            return 8 + std::max(0, result);
         }
 
         void LoRaDemodModule::emit_payload(const uint8_t *data, int len)
@@ -581,26 +577,26 @@ namespace fengyun4
                             read_pos = pkt_start; break;
                         }
 
-                        ldro = true;
-
+                        // The PHY header is always sent at reduced rate (SF-2 bits per
+                        // symbol), independent of the payload LDRO setting.
                         std::vector<uint16_t> hsym(8);
                         for (int i = 0; i < 8; ++i) {
                             auto r = dechirp(sample_buffer, ns + (size_t)i * sample_num);
                             hsym[i] = (uint16_t)peak_idx_to_symbol(r.second, sr.preamble_bin);
                         }
 
-                        auto comp = dynamic_compensation(hsym, sr.cfo);
-                        auto gc = gray_coding(comp);
-                        std::vector<uint16_t> first8(gc.begin(), gc.begin() + std::min<size_t>(8, gc.size()));
+                        auto comp_h = dynamic_compensation(hsym, sr.cfo, true);
+                        auto gc_h = gray_coding(comp_h, true);
+                        std::vector<uint16_t> first8(gc_h.begin(), gc_h.begin() + 8);
                         auto cw = diag_deinterleave(first8, sf - 2);
                         auto nibbles = hamming_decode(cw, 8);
 
                         if (nibbles.size() < 5) { header_fail++; read_pos = ns + 7 * sample_num; continue; }
-                        
+
                         int p_len = nibbles[0] * 16 + nibbles[1];
                         bool crc_en = (nibbles[2] & 1) != 0;
                         int cr_val = nibbles[2] >> 1;
-                        
+
                         std::vector<uint8_t> cdata(12);
                         for (int i = 0; i < 3; ++i)
                             for (int j = 0; j < 4; ++j)
@@ -613,8 +609,7 @@ namespace fengyun4
                                        (cs[4] == (nibbles[4] & 1));
 
                         if (!h_valid) { header_fail++; read_pos = ns + 7 * sample_num; continue; }
-
-                        if (cr_val < 1 || cr_val > 4) {
+                        if (p_len <= 0 || cr_val < 1 || cr_val > 4) {
                             header_fail++;
                             read_pos = ns + 7 * sample_num;
                             continue;
@@ -625,100 +620,112 @@ namespace fengyun4
                         coding_rate = cr_val;
                         header_has_crc = crc_en;
 
-                        int sym_num = calc_sym_num(true, payload_len, coding_rate, header_has_crc, sf, ldro);
-                        if (ns + (size_t)sym_num * sample_num > sample_buffer.size()) {
-                            read_pos = pkt_start; break;
-                        }
+                        // The first payload nibbles are carried by the codewords
+                        // left over in the 8-symbol header block. Everything after
+                        // that is grouped in blocks of (CR + 4) symbols.
+                        const int ppm_h = sf - 2;
+                        const int need_nibbles = 2 * payload_len + (header_has_crc ? 4 : 0);
+                        const int first_payload = ppm_h - 5;
+                        const int remaining_nibbles = std::max(0, need_nibbles - first_payload);
+                        const bool ldro_pref = ((double)(1u << sf) / (double)bw_hz) > 0.016;
 
-                        std::vector<uint16_t> syms(sym_num);
-                        for (int i = 0; i < 8; ++i) syms[i] = hsym[i];
-                        for (int i = 8; i < sym_num; ++i) {
-                            auto r = dechirp(sample_buffer, ns + (size_t)i * sample_num);
-                            syms[i] = (uint16_t)peak_idx_to_symbol(r.second, sr.preamble_bin);
-                        }
-
-                        auto comp_all = dynamic_compensation(syms, sr.cfo);
-                        auto gc_all = gray_coding(comp_all);
-
-                        std::vector<uint8_t> nib_all;
-                        int rdd = coding_rate + 4;
-                        for (size_t i = 8; i + (size_t)rdd <= gc_all.size(); i += rdd) {
-                            int ppm = ldro ? sf - 2 : sf;
-                            std::vector<uint16_t> chunk(gc_all.begin() + i, gc_all.begin() + i + rdd);
-                            auto c_chunk = diag_deinterleave(chunk, ppm);
-                            auto nb = hamming_decode(c_chunk, rdd);
-                            nib_all.insert(nib_all.end(), nb.begin(), nb.end());
-                        }
-
-                        if (nib_all.size() % 2 == 1) nib_all.push_back(0);
-                        int data_len = (int)nib_all.size() / 2;
-                        std::vector<uint8_t> data(data_len);
-                        for (int i = 0; i < data_len; ++i) {
-                            data[i] = (uint8_t)((nib_all[2 * i + 1] << 4) | nib_all[2 * i]);
-                        }
-
-                        // 保存 CRC 校验前的原始文件和 Hex 文本
-                        {
-                            std::ofstream raw_bin("lora_pre_crc.bin", std::ios::app | std::ios::binary);
-                            raw_bin.write((const char*)data.data(), data.size());
-                            raw_bin.close();
-                            
-                            std::ofstream raw_hex("lora_pre_crc.hex.txt", std::ios::app);
-                            char hexbuf[8];
-                            for (int i = 0; i < data_len; ++i) {
-                                snprintf(hexbuf, sizeof(hexbuf), "%02X ", data[i]);
-                                raw_hex << hexbuf;
-                            }
-                            raw_hex << "\n";
-                            raw_hex.close();
-                        }
-
-                        bool crc_ok = false;
                         std::vector<uint8_t> payload;
+                        bool decoded = false, need_more = false;
+                        bool ldro_used = ldro_pref;
+                        int used_syms = 0;
 
-                        size_t required = (size_t)payload_len + (header_has_crc ? 2u : 0u);
+                        for (int attempt = 0; attempt < 2 && !decoded; ++attempt) {
+                            bool use_ldro = (attempt == 0) ? ldro_pref : !ldro_pref;
+                            int ppm = use_ldro ? sf - 2 : sf;
+                            int pay_blocks = (remaining_nibbles + ppm - 1) / ppm;
+                            int total_syms = 8 + pay_blocks * (coding_rate + 4);
 
-                        if (data.size() >= required) {
-                            // 只提取 Payload，不包含 CRC
-                            payload.assign(data.begin(), data.begin() + payload_len);
-
-                            // Python 只对 Payload 去白化
-                            dewhiten(payload);
-
-                            if (header_has_crc) {
-                                // 完全复现 Python calc_crc(payload)
-                                auto checksum = calc_crc(payload);
-
-                                // CRC 字节仍然来自未去白化的原始 data
-                                uint8_t received_low = data[payload_len];
-                                uint8_t received_high = data[payload_len + 1];
-
-                                logger->info("CRC: RX=%02X%02X CALC=%02X%02X",
-                                             received_low, received_high,
-                                             checksum.first, checksum.second);
-
-                                crc_ok = received_low == checksum.first &&
-                                         received_high == checksum.second;
-                            } else {
-                                crc_ok = true;
+                            if (ns + (size_t)total_syms * sample_num > sample_buffer.size()) {
+                                used_syms = std::max(used_syms, total_syms);
+                                need_more = true;
+                                continue;
                             }
-                        } else {
-                            logger->warn("LoRa decoded payload too short: have=%d need=%d",
-                                         (int)data.size(), (int)required);
+
+                            std::vector<uint16_t> raw(total_syms);
+                            for (int i = 0; i < 8; ++i) raw[i] = hsym[i];
+                            for (int i = 8; i < total_syms; ++i) {
+                                auto r = dechirp(sample_buffer, ns + (size_t)i * sample_num);
+                                raw[i] = (uint16_t)peak_idx_to_symbol(r.second, sr.preamble_bin);
+                            }
+
+                            auto comp_all = dynamic_compensation(raw, sr.cfo, use_ldro);
+                            for (int i = 0; i < 8; ++i) comp_all[i] = comp_h[i];
+                            auto gc_all = gray_coding(comp_all, use_ldro);
+                            for (int i = 0; i < 8; ++i) gc_all[i] = gc_h[i];
+
+                            std::vector<uint16_t> nib_all(nibbles.begin() + 5, nibbles.end());
+                            const int rdd = coding_rate + 4;
+                            for (int i = 8; i + rdd <= total_syms; i += rdd) {
+                                std::vector<uint16_t> chunk(gc_all.begin() + i, gc_all.begin() + i + rdd);
+                                auto c_chunk = diag_deinterleave(chunk, ppm);
+                                auto nb = hamming_decode(c_chunk, rdd);
+                                nib_all.insert(nib_all.end(), nb.begin(), nb.end());
+                            }
+
+                            if ((int)nib_all.size() < need_nibbles) {
+                                used_syms = total_syms;
+                                continue;
+                            }
+                            nib_all.resize(need_nibbles);
+
+                            int data_len = need_nibbles / 2;
+                            std::vector<uint8_t> data(data_len);
+                            for (int i = 0; i < data_len; ++i)
+                                data[i] = (uint8_t)((nib_all[2 * i + 1] << 4) | nib_all[2 * i]);
+
+                            std::vector<uint8_t> candidate(data.begin(), data.begin() + payload_len);
+                            dewhiten(candidate);
+
+                            bool ok = true;
+                            if (header_has_crc) {
+                                auto checksum = calc_crc(candidate);
+                                uint8_t rx_low = data[payload_len];
+                                uint8_t rx_high = data[payload_len + 1];
+                                ok = (rx_low == checksum.first && rx_high == checksum.second);
+                                if (!ok)
+                                    logger->debug("LoRa CRC mismatch (ldro=%d): RX=%02X%02X CALC=%02X%02X",
+                                                  (int)use_ldro, rx_low, rx_high, checksum.first, checksum.second);
+                            }
+
+                            used_syms = total_syms;
+                            if (ok) {
+                                decoded = true;
+                                ldro_used = use_ldro;
+                                payload = candidate;
+                            }
                         }
 
-                        if (crc_ok) {
-                            packets_ok++;
-                            logger->info("LoRa Packet OK! len=%d cfo=%.1f", payload_len, sr.cfo);
-                            emit_payload(payload.data(), (int)payload.size());
-                        } else {
+                        if (!decoded && need_more) {
+                            // Wait for the rest of the packet to arrive.
+                            read_pos = pkt_start;
+                            break;
+                        }
+
+                        if (!decoded) {
                             if (header_has_crc) packets_crc_fail++;
+                            read_pos = ns + (size_t)std::max(used_syms, 8) * sample_num;
+                            size_t back_len = (size_t)preamble_len * sample_num;
+                            if (read_pos > back_len) read_pos -= back_len;
+                            else read_pos = 0;
+                            continue;
                         }
 
-                        read_pos = ns + (size_t)sym_num * sample_num;
-                        size_t back_len = (size_t)preamble_len * sample_num;
-                        if (read_pos > back_len) read_pos -= back_len;
-                        else read_pos = 0;
+                        ldro = ldro_used;
+                        packets_ok++;
+                        logger->info("LoRa Packet OK! len=%d cfo=%.1f ldro=%d", payload_len, sr.cfo, (int)ldro_used);
+                        emit_payload(payload.data(), (int)payload.size());
+
+                        read_pos = ns + (size_t)used_syms * sample_num;
+                        {
+                            size_t back_len = (size_t)preamble_len * sample_num;
+                            if (read_pos > back_len) read_pos -= back_len;
+                            else read_pos = 0;
+                        }
                     }
 
                     if (read_pos > sample_buffer.size()) read_pos = sample_buffer.size();
@@ -776,16 +783,36 @@ namespace fengyun4
 
         void LoRaDemodModule::drawUI(bool window)
         {
-            BaseDemodModule::drawUI(window);
+            ImGui::Begin(name.c_str(), NULL, window ? 0 : NOWINDOW_FLAGS);
 
-            ImGui::Begin("LoRa Decoder Stats", NULL, window ? 0 : NOWINDOW_FLAGS);
+            ImGui::BeginGroup();
+            constellation.draw();
+            ImGui::EndGroup();
 
-            ImGui::Text("Preamble: %llu", (unsigned long long)preambles_detected.load());
-            ImGui::Text("Sync: %llu", (unsigned long long)sync_found.load());
-            ImGui::Text("Header: %llu", (unsigned long long)headers_valid.load());
-            ImGui::Text("FFT calls: %llu", (unsigned long long)fft_calls.load());
+            ImGui::SameLine();
 
+            ImGui::BeginGroup();
+            ImGui::Button("Signal", {200 * ui_scale, 20 * ui_scale});
+            if (show_freq) {
+                ImGui::Text("Freq : ");
+                ImGui::SameLine();
+                ImGui::Text("%.1f Hz", display_freq);
+            }
+            ImGui::Text("Packets OK : %d", packets_ok.load());
+            ImGui::Text("CRC failed : %d", packets_crc_fail.load());
+            ImGui::Text("Preamble   : %llu", (unsigned long long)preambles_detected.load());
+            ImGui::Text("Header     : %llu", (unsigned long long)headers_valid.load());
+            ImGui::Text("FFT calls  : %llu", (unsigned long long)fft_calls.load());
+            snr_plot.draw(snr, peak_snr);
+            ImGui::EndGroup();
+
+            if (!streamingInput)
+                ImGui::ProgressBar((double)progress / (double)filesize,
+                                   ImVec2(ImGui::GetContentRegionAvail().x, 20 * ui_scale));
+
+            drawStopButton();
             ImGui::End();
+            drawFFT();
         }
 
         std::string LoRaDemodModule::getID() { return "lora_demod"; }
