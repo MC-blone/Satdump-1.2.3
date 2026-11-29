@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SatDump 青春版</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="layout">
+    <!-- 侧边栏 -->
+    <aside class="sidebar">
+      <div class="brand">
+        <h1>SatDump<span>青春版</span></h1>
+      </div>
+      <nav>
+        <a href="#" data-page="home" class="nav-link active">首页 / Home</a>
+        <a href="#" data-page="download" class="nav-link">下载 / Download</a>
+        <a href="https://github.com/MC-blone/Satdump-1.2.3" target="_blank" rel="noopener">GitHub</a>
+        <a href="#" data-page="about" class="nav-link">关于 / About</a>
+      </nav>
+      <div class="sidebar-footer">
+        <button id="lang-toggle" class="icon-btn" title="切换语言">EN</button>
+        <button id="theme-toggle" class="icon-btn" title="切换主题">🌙</button>
+      </div>
+    </aside>
+
+    <!-- 主内容区 -->
+    <main class="content">
+      <!-- ========== 首页 ========== -->
+      <section id="page-home" class="page active">
+        <div class="lang-zh">
+          <h2>SatDump 青春版</h2>
+          <p class="subtitle">基于 SatDump 的衍生版本 · 修改者 MC_blone</p>
+          <img src="../icon.png" alt="SatDump Icon" class="icon" onerror="this.style.display='none'" />
+          <p>一款通用的卫星数据处理软件。这是原版 SatDump 的衍生版本，<strong>非官方项目</strong>。</p>
+          <p>感谢 Crosswalkersam 提供的图标。</p>
+          <h3>快速开始</h3>
+          <ul>
+            <li><strong>离线处理</strong>：选择处理流程 → 选择输入文件 → 设置输入级别 → 检查设置 → 点击“开始”。</li>
+            <li><strong>实时处理 / 录制</strong>：进入 Recorder 选项卡 → 选择并启动 SDR 设备 → 选择处理流程 → 启动。处理和录制可同时使用。</li>
+          </ul>
+          <h3>命令行示例</h3>
+          <pre><code>satdump metop_ahrpt baseband /home/user/metop_baseband.cs16 metop_output_directory --samplerate 6e6 --baseband_format cs16</code></pre>
+          <p>详细文档请参阅 <a href="https://docs.satdump.org" target="_blank" rel="noopener">docs.satdump.org</a>。</p>
+        </div>
+        <div class="lang-en" hidden>
+          <h2>SatDump Youth Edition</h2>
+          <p class="subtitle">A derivative of SatDump · Modified by MC_blone</p>
+          <img src="../icon.png" alt="SatDump Icon" class="icon" onerror="this.style.display='none'" />
+          <p>A general-purpose satellite data processing software. This is a derivative of the original SatDump, <strong>not an official project</strong>.</p>
+          <p>Thanks to Crosswalkersam for the icon.</p>
+          <h3>Quick Start</h3>
+          <ul>
+            <li><strong>Offline processing</strong>: Select a pipeline → select input file → set input level → check settings → click "Start".</li>
+            <li><strong>Live processing / recording</strong>: Go to the Recorder tab → select and start your SDR device → choose a pipeline → start. Processing and recording can run simultaneously.</li>
+          </ul>
+          <h3>CLI example</h3>
+          <pre><code>satdump metop_ahrpt baseband /home/user/metop_baseband.cs16 metop_output_directory --samplerate 6e6 --baseband_format cs16</code></pre>
+          <p>See <a href="https://docs.satdump.org" target="_blank" rel="noopener">docs.satdump.org</a> for detailed documentation.</p>
+        </div>
+      </section>
+
+      <!-- ========== 下载 ========== -->
+      <section id="page-download" class="page">
+        <div class="lang-zh">
+          <h2>下载</h2>
+          <p class="note">以下均为 Night-build 构建。源码构建方式请参阅 GitHub 仓库。</p>
+
+          <h3>Windows</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_x64_Installer.exe">Windows x64 安装版</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_arm64_Installer.exe">Windows ARM64 安装版</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_x64_Portable.zip">Windows x64 便携版</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_arm64_Portable.zip">Windows ARM64 便携版</a>
+          </div>
+
+          <h3>Android</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Android.apk">Android APK</a>
+          </div>
+
+          <h3>Linux</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/satdump_ubuntu_24.04_amd64.deb">Ubuntu 24.04 (amd64)</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/satdump_ubuntu_22.04_amd64.deb">Ubuntu 22.04 (amd64)</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump.AppImage">AppImage</a>
+          </div>
+        </div>
+        <div class="lang-en" hidden>
+          <h2>Download</h2>
+          <p class="note">All builds below are Night-builds. See the GitHub repo for building from source.</p>
+
+          <h3>Windows</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_x64_Installer.exe">Windows x64 Installer</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_arm64_Installer.exe">Windows ARM64 Installer</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_x64_Portable.zip">Windows x64 Portable</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Windows_arm64_Portable.zip">Windows ARM64 Portable</a>
+          </div>
+
+          <h3>Android</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump-Android.apk">Android APK</a>
+          </div>
+
+          <h3>Linux</h3>
+          <div class="btn-grid">
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/satdump_ubuntu_24.04_amd64.deb">Ubuntu 24.04 (amd64)</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/satdump_ubuntu_22.04_amd64.deb">Ubuntu 22.04 (amd64)</a>
+            <a class="dl-btn" href="https://github.com/MC-blone/Satdump-1.2.3/releases/download/Night-build/SatDump.AppImage">AppImage</a>
+          </div>
+        </div>
+      </section>
+
+      <!-- ========== 关于 ========== -->
+      <section id="page-about" class="page">
+        <div class="lang-zh">
+          <h2>关于</h2>
+          <p><strong>SatDump 青春版</strong> 是 <a href="https://github.com/altillimity/SatDump" target="_blank" rel="noopener">SatDump</a> 的衍生版本，修改者为 <strong>MC_blone</strong>。</p>
+          <p>本项目<strong>不是</strong>官方 SatDump 项目，与原项目作者无隶属关系。原版 SatDump 由 Crosswalkersam 等开发者维护，图标亦由 Crosswalkersam 提供。</p>
+          <p>本版本按原项目许可证分发。详细文档请参阅 <a href="https://docs.satdump.org" target="_blank" rel="noopener">docs.satdump.org</a>，源码与问题反馈请前往 <a href="https://github.com/MC-blone/Satdump-1.2.3" target="_blank" rel="noopener">GitHub 仓库</a>。</p>
+        </div>
+        <div class="lang-en" hidden>
+          <h2>About</h2>
+          <p><strong>SatDump Youth Edition</strong> is a derivative of <a href="https://github.com/altillimity/SatDump" target="_blank" rel="noopener">SatDump</a>, modified by <strong>MC_blone</strong>.</p>
+          <p>This project is <strong>not</strong> the official SatDump project and is not affiliated with its original authors. The original SatDump is maintained by Crosswalkersam and other contributors; the icon is also provided by Crosswalkersam.</p>
+          <p>This edition is distributed under the original project's license. See <a href="https://docs.satdump.org" target="_blank" rel="noopener">docs.satdump.org</a> for detailed documentation, and the <a href="https://github.com/MC-blone/Satdump-1.2.3" target="_blank" rel="noopener">GitHub repo</a> for source code and issue reporting.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
