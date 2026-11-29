@@ -59,6 +59,7 @@ namespace metop
           d_fix_timeout(parameters.contains("fix_timeout") ? parameters["fix_timeout"].get<int>() : 120),
           viterbi(d_viterbi_ber_thresold, d_viterbi_outsync_after, BUFFER_SIZE),
           deframer(d_cadu_size * 8),
+          fix_deframer(d_cadu_size * 8),
           fix_framer(d_cadu_size * 8, CCSDS_SYNC_WORD, d_fix_asm_errors, d_fix_lock_syncs),
           avhrr_reader(false, -1),
           demuxer_vcid9(882, true),
@@ -67,6 +68,7 @@ namespace metop
         viterbi_out = new uint8_t[BUFFER_SIZE * 2];
         soft_buffer = new int8_t[BUFFER_SIZE];
         deframer.STATE_SYNCED = 18;
+        fix_deframer.STATE_SYNCED = 18;
 
         // Parameter name: use_fix
         use_fix = d_parameters.contains("use_fix") ? d_parameters["use_fix"].get<bool>() : false;
@@ -151,9 +153,6 @@ namespace metop
 
         last_normal_sync = time(NULL);
         last_asm_seen = time(NULL);
-
-        uint64_t hits_snapshot = 0;
-        time_t   hits_time = time(NULL);
 
         auto emit_cadu = [&](uint8_t *cadu, bool from_fix, bool asm_ok = true)
         {
@@ -334,7 +333,7 @@ namespace metop
                                     fix_bits[nbits++] = (uint8_t)((c[b >> 3] >> (7 - (b & 7))) & 1);
                             }
 
-                            int fframes = deframer.work(fix_bits.data(), nbits, frame_buffer.data());
+                            int fframes = fix_deframer.work(fix_bits.data(), nbits, frame_buffer.data());
                             for (int i = 0; i < fframes; i++)
                                 emit_cadu(&frame_buffer[(size_t)i * d_cadu_size], true, true);
                         }
@@ -369,11 +368,9 @@ namespace metop
                 else                                         ui_state = FIX_LOCKING;
                 fix_ui_state.store(ui_state);
 
-                // Reset Viterbi after 10 unsynced blocks, but never while the
-                // fix path is holding the stream: it needs a stable bit phase.
-                bool fix_holding = use_fix && !fix_suspended &&
-                                   last_asm_seen != 0 && now - last_asm_seen <= 2;
-                if (deframer.getState() == deframer.STATE_NOSYNC && !fix_holding)
+                // Viterbi is the original decoder's business: the fix path
+                // never holds or resets it.
+                if (deframer.getState() == deframer.STATE_NOSYNC)
                 {
                     noSyncsRuns++;
                     if (noSyncsRuns >= 10) { viterbi.reset(); noSyncsRuns = 0; }
@@ -383,25 +380,6 @@ namespace metop
                     noSyncsRuns = 0;
                 }
 
-                // Fake-lock recovery: Viterbi says SYNCED but no ASM has been
-                // seen for seconds while trying to lock (wrong phase or wrong
-                // puncturing shift). Force a re-acquisition.
-                if (use_fix && vit_state != 0 && !fix_framer.locked() &&
-                    def_state != deframer.STATE_SYNCED)
-                {
-                    uint64_t hits = fix_asm_hits.load();
-                    if (hits != hits_snapshot)
-                    {
-                        hits_snapshot = hits;
-                        hits_time = now;
-                    }
-                    else if (now - hits_time > 5)
-                    {
-                        hits_time = now;
-                        viterbi.reset();
-                        fix_framer.reset();
-                    }
-                }
             }
 
             if (input_data_type == DATA_FILE)

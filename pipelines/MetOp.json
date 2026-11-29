@@ -69,8 +69,27 @@
                 "type": "bool",
                 "value": true,
                 "name": "use_fix",
-                "description": "Force-emit CADU frames when the Deframer is in NOSYNC but Viterbi is still locked. Only enable when the normal pipeline keeps dropping frames."
+                "description": "Recover CADUs directly from the raw Viterbi bit stream when the Deframer is stuck (NOSYNC or SYNCING). Tolerant ASM search, independent of the Deframer state. Enable when Viterbi is locked but no frames / no image comes out."
+            },
+            "fix_asm_errors": {
+                "type": "int",
+                "value": 4,
+                "name": "fix_asm_errors",
+                "description": "Max bit errors accepted in the 32 bit CCSDS ASM while fixing (0-12). 4 covers roughly 1-5% BER. Raise to 5-6 if the Fix window shows SEARCHING ASM with ASM best just above the tolerance."
+            },
+            "fix_lock_syncs": {
+                "type": "int",
+                "value": 5,
+                "name": "fix_lock_syncs",
+                "description": "Consecutive ASMs required before the fix starts injecting CADUs at the predicted positions. Lower = locks faster, higher = less risk of locking on noise."
+            },
+            "fix_timeout": {
+                "type": "int",
+                "value": 120,
+                "name": "fix_timeout",
+                "description": "Seconds the main Deframer may stay unsynced before the fix stops (0 = never stop). Re-armed as soon as the Deframer syncs again."
             }
+
         },
         "work": {
             "baseband": {},
@@ -85,14 +104,13 @@
             "cadu": {
                 "metop_ahrpt_decoder": {
                     "viterbi_outsync_after": 10,
-                    "viterbi_ber_thresold": 114514,
+                    "viterbi_ber_thresold": 114514.0,
                     "cadu_size": 1024
                 }
             },
             "products": { "metop_instruments": {} }
         }
     },
-
     "metop_dump": {
         "name": "MetOp X-Band Dump",
         "live": false,

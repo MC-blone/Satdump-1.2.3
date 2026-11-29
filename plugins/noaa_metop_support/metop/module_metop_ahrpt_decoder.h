@@ -47,6 +47,9 @@ namespace metop
 
         viterbi::Viterbi3_4 viterbi;
         deframing::BPSK_CCSDS_Deframer deframer;
+        // Completely separate framer for the fix path: the original deframer
+        // is never fed anything artificial.
+        deframing::BPSK_CCSDS_Deframer fix_deframer;
         ASMFixFramer fix_framer;
 
         int errors[4];
