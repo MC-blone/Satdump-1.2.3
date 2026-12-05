@@ -300,7 +300,7 @@ index 2f66e5562..161d84d9d 100644
          else
              throw satdump_exception("CCSDS Simple PSK Decoder : invalid constellation type!");
 diff --git a/src-core/modules/demod/module_psk_demod.cpp b/src-core/modules/demod/module_psk_demod.cpp
-index 88fa21279..248ea341b 100644
+index 88fa21279..1c6909f43 100644
 --- a/src-core/modules/demod/module_psk_demod.cpp
 +++ b/src-core/modules/demod/module_psk_demod.cpp
 @@ -2,6 +2,7 @@
@@ -448,7 +448,7 @@ index 88fa21279..248ea341b 100644
              delay->start();
          rec->start();
  
-@@ -195,19 +254,36 @@ namespace demod
+@@ -195,19 +254,34 @@ namespace demod
              // Update freq
              display_freq = dsp::rad_to_hz(pll->getFreq(), final_samplerate);
  
@@ -474,13 +474,11 @@ index 88fa21279..248ea341b 100644
 +
 +            if (is_bpsk) // BPSK Only uses the Q branch... So don't output useless data
 +            {
-+#pragma omp simd
 +                for (int i = 0; i < dat_size; i++)
 +                    sym_buffer[i] = clamp(sym[i].real * scale);
 +            }
              else // Otherwise, for all other consts, we need both
              {
-+#pragma omp simd
                  for (int i = 0; i < dat_size; i++)
                  {
 -                    sym_buffer[i * 2] = clamp(rec->output_stream->readBuf[i].real * 100);
@@ -490,7 +488,7 @@ index 88fa21279..248ea341b 100644
                  }
              }
  
-@@ -249,10 +325,12 @@ namespace demod
+@@ -249,10 +323,12 @@ namespace demod
              carrier_pll->stop();
              carrier_dc->stop();
          }
@@ -504,7 +502,7 @@ index 88fa21279..248ea341b 100644
              delay->stop();
          rec->stop();
          rec->output_stream->stopReader();
-@@ -268,7 +346,7 @@ namespace demod
+@@ -268,7 +344,7 @@ namespace demod
  
      std::vector<std::string> PSKDemodModule::getParameters()
      {

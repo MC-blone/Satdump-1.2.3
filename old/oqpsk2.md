@@ -17,7 +17,7 @@
 2. 载波环支持「宽环捕获 + 窄环跟踪」两段式，便于低 SNR 捕获。
 3. 输出 int8 软符号（I/Q 交织），按 SNR 估计的信号幅度归一化，
    直接给软判决 Viterbi / LDPC 使用。
-4. 软输出循环使用 `omp simd`；SNR 估计去掉每样本 6 次 `sqrt`。
+4. 软输出循环保持简单（不使用 MSVC 不支持的 `omp simd`）；SNR 估计去掉每样本 6 次 `sqrt`。
 5. CCSDS 的 conv_concat / LDPC / simple_psk 解码器识别 `oqpsk2`
    （`bpsk2`/`qpsk2` 也一并识别），pipeline 不需要改文件。
 
@@ -72,7 +72,7 @@ git apply -R old/oqpsk2_soft.patch # 回退
 
 ## 验证情况
 
-- 已用 clang 对以上文件做语法检查，通过。
+- 已用 clang 对以上文件做语法检查，通过；已去掉 MSVC 不支持的 `#pragma omp simd`。
 - 未在真实基带和完整构建上实测 -2 dB 门限；建议先看
   `pll_bw`（0.0003~0.001）和 `oqpsk_delay_i`。
 - 若窄环仍锁不住，下一步可加前馈 Viterbi&Viterbi 载波恢复。

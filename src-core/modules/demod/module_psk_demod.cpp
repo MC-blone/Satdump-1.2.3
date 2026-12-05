@@ -273,13 +273,11 @@ namespace demod
 
             if (is_bpsk) // BPSK Only uses the Q branch... So don't output useless data
             {
-#pragma omp simd
                 for (int i = 0; i < dat_size; i++)
                     sym_buffer[i] = clamp(sym[i].real * scale);
             }
             else // Otherwise, for all other consts, we need both
             {
-#pragma omp simd
                 for (int i = 0; i < dat_size; i++)
                 {
                     sym_buffer[i * 2] = clamp(sym[i].real * scale);
