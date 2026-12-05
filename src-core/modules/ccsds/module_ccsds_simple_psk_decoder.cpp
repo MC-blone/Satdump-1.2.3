@@ -46,9 +46,10 @@ namespace ccsds
         frame_buffer = new uint8_t[d_cadu_size * 2]; // Larger by safety
 
         // Get constellation
-        if (d_constellation_str == "bpsk")
+        if (d_constellation_str == "bpsk" || d_constellation_str == "bpsk2")
             d_constellation = dsp::BPSK;
-        else if (d_constellation_str == "qpsk")
+        else if (d_constellation_str == "qpsk" || d_constellation_str == "qpsk2" ||
+                 d_constellation_str == "oqpsk" || d_constellation_str == "oqpsk2")
             d_constellation = dsp::QPSK;
         else
             throw satdump_exception("CCSDS Simple PSK Decoder : invalid constellation type!");

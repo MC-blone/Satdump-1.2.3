@@ -2,13 +2,22 @@
 
 namespace dsp
 {
-    CostasLoopBlock::CostasLoopBlock(std::shared_ptr<dsp::stream<complex_t>> input, float loop_bw, unsigned int order, float freq_limit)
-        : Block(input), order(order), loop_bw(loop_bw), freq_limit_min(-freq_limit), freq_limit_max(freq_limit)
+    static void costas_coeffs(float loop_bw, float &alpha, float &beta)
     {
         float damping = sqrtf(2.0f) / 2.0f;
         float denom = (1.0 + 2.0 * damping * loop_bw + loop_bw * loop_bw);
         alpha = (4 * damping * loop_bw) / denom;
         beta = (4 * loop_bw * loop_bw) / denom;
+    }
+
+    CostasLoopBlock::CostasLoopBlock(std::shared_ptr<dsp::stream<complex_t>> input, float loop_bw, unsigned int order, float freq_limit,
+                                     float acquire_bw, int acquire_samples)
+        : Block(input), order(order), loop_bw(loop_bw),
+          acquire_samples(acquire_bw > 0.0f ? acquire_samples : 0),
+          freq_limit_min(-freq_limit), freq_limit_max(freq_limit)
+    {
+        costas_coeffs(loop_bw, alpha, beta);
+        costas_coeffs(acquire_bw > 0.0f ? acquire_bw : loop_bw, alpha_acq, beta_acq);
     }
 
     void CostasLoopBlock::work()
@@ -47,9 +56,17 @@ namespace dsp
             // Clip error
             error = branchless_clip(error, 1.0);
 
-            // Compute new freq and phase.
-            freq += beta * error;
-            phase += freq + alpha * error;
+            // Compute new freq and phase. Use the wide acquisition loop
+            // first, then the narrow tracking loop.
+            bool acquiring = sample_count < acquire_samples;
+            float a = acquiring ? alpha_acq : alpha;
+            float b = acquiring ? beta_acq : beta;
+
+            freq += b * error;
+            phase += freq + a * error;
+
+            if (acquiring)
+                sample_count++;
 
             // Wrap phase
             while (phase > (2 * M_PI))

@@ -2,6 +2,7 @@
 #include "common/dsp/filter/firdes.h"
 #include "logger.h"
 #include "imgui/imgui.h"
+#include <cmath>
 
 namespace demod
 {
@@ -54,21 +55,39 @@ namespace demod
         if (parameters.count("clock_omega_relative_limit") > 0)
             d_clock_omega_relative_limit = parameters["clock_omega_relative_limit"].get<float>();
 
-        // BPSK Stuff
-        is_bpsk = constellation_type == "bpsk";
+        // The "2" variants are the soft-output versions. Only oqpsk2 has a
+        // dedicated low-SNR path for now; bpsk2/qpsk2 are accepted and use
+        // the normal PSK path with the same soft output.
+        is_oqpsk2 = constellation_type == "oqpsk2";
+        is_soft = is_oqpsk2 || constellation_type == "bpsk2" || constellation_type == "qpsk2";
+        is_bpsk = constellation_type == "bpsk" || constellation_type == "bpsk2";
 
         // OQPSK Stuff
-        is_oqpsk = constellation_type == "oqpsk";
+        is_oqpsk = constellation_type == "oqpsk" || is_oqpsk2;
         if (is_oqpsk)
         {
             MIN_SPS = 1.6;
             MAX_SPS = 2.4;
         }
 
+        // Soft output settings
+        if (parameters.count("soft_llr") > 0)
+            d_soft_llr = parameters["soft_llr"].get<bool>();
+        else
+            d_soft_llr = is_oqpsk2;
+
+        if (parameters.count("soft_scale") > 0)
+            d_soft_scale = parameters["soft_scale"].get<float>();
+
+        if (parameters.count("oqpsk_delay_i") > 0)
+            d_oqpsk_delay_i = parameters["oqpsk_delay_i"].get<bool>();
+
         // Window Name in the UI
-        if (constellation_type == "bpsk")
+        if (is_oqpsk2)
+            name = "OQPSK2 Soft Demodulator";
+        else if (is_bpsk)
             name = "BPSK Demodulator";
-        else if (constellation_type == "qpsk")
+        else if (constellation_type == "qpsk" || constellation_type == "qpsk2")
             name = "QPSK Demodulator";
         else if (constellation_type == "oqpsk")
             name = "OQPSK Demodulator";
@@ -88,7 +107,7 @@ namespace demod
 
         if (d_has_carrier)
         {
-            if (constellation_type != "bpsk")
+            if (!is_bpsk)
                 throw satdump_exception("For carrier mode, constellation must be BPSK!");
 
             float d_carrier_pll_bw;
@@ -113,21 +132,59 @@ namespace demod
         if (d_parameters.count("costas_max_offset") > 0)
             costas_max_offset = dsp::hz_to_rad(d_parameters["costas_max_offset"].get<float>(), final_samplerate);
 
-        if (constellation_type == "bpsk")
-            pll = std::make_shared<dsp::CostasLoopBlock>(d_has_carrier ? carrier_dc->output_stream : rrc->output_stream, d_loop_bw, 2, costas_max_offset);
-        else if (constellation_type == "qpsk" || constellation_type == "oqpsk")
-            pll = std::make_shared<dsp::CostasLoopBlock>(rrc->output_stream, d_loop_bw, 4, costas_max_offset);
+        std::shared_ptr<dsp::stream<complex_t>> demod_stream = d_has_carrier ? carrier_dc->output_stream : rrc->output_stream;
+
+        // OQPSK2 : compensate the half-symbol offset BEFORE carrier recovery,
+        // so the Costas loop sees a clean QPSK constellation. Fractional delay
+        // means we do NOT need to force the sample rate to 2 SPS.
+        if (is_oqpsk2)
+        {
+            frac_delay = std::make_shared<dsp::FractionalDelayBlock>(demod_stream, final_sps * 0.5f, d_oqpsk_delay_i);
+            demod_stream = frac_delay->output_stream;
+        }
+
+        // oqpsk2 acquires with a wider loop, then tracks with the narrow one.
+        // This is what makes a -2 dB lock practical: a narrow loop alone takes
+        // far too long to pull in, a wide loop alone is too noisy to hold.
+        float pll_acq_bw = 0.0f;
+        int pll_acq_samples = 0;
+        if (is_oqpsk2)
+        {
+            if (d_parameters.count("pll_acquire_bw") > 0)
+                pll_acq_bw = d_parameters["pll_acquire_bw"].get<float>();
+            else
+                pll_acq_bw = d_loop_bw * 8.0f > 0.01f ? d_loop_bw * 8.0f : 0.01f;
+
+            if (d_parameters.count("pll_acquire_samples") > 0)
+                pll_acq_samples = d_parameters["pll_acquire_samples"].get<int>();
+            else
+                pll_acq_samples = (int)(final_samplerate * 0.002f);
+        }
+
+        if (is_bpsk)
+            pll = std::make_shared<dsp::CostasLoopBlock>(demod_stream, d_loop_bw, 2, costas_max_offset);
+        else if (constellation_type == "qpsk" || constellation_type == "qpsk2" || is_oqpsk)
+            pll = std::make_shared<dsp::CostasLoopBlock>(demod_stream, d_loop_bw, 4, costas_max_offset, pll_acq_bw, pll_acq_samples);
         else if (constellation_type == "8psk")
-            pll = std::make_shared<dsp::CostasLoopBlock>(rrc->output_stream, d_loop_bw, 8, costas_max_offset);
+            pll = std::make_shared<dsp::CostasLoopBlock>(demod_stream, d_loop_bw, 8, costas_max_offset);
 
+        std::shared_ptr<dsp::stream<complex_t>> pll_stream = pll->output_stream;
         if (d_post_costas_dc_blocking)
-            post_pll_dc = std::make_shared<dsp::CorrectIQBlock<complex_t>>(pll->output_stream);
+        {
+            post_pll_dc = std::make_shared<dsp::CorrectIQBlock<complex_t>>(pll_stream);
+            pll_stream = post_pll_dc->output_stream;
+        }
 
-        if (is_oqpsk)
-            delay = std::make_shared<dsp::DelayOneImagBlock>(d_post_costas_dc_blocking ? post_pll_dc->output_stream : pll->output_stream);
+        // Legacy OQPSK keeps its existing one-sample delay at the current SPS.
+        // oqpsk2 already did the offset correction before the carrier loop.
+        if (is_oqpsk && !is_oqpsk2)
+        {
+            delay = std::make_shared<dsp::DelayOneImagBlock>(pll_stream);
+            pll_stream = delay->output_stream;
+        }
 
         // Clock recovery
-        rec = std::make_shared<dsp::MMClockRecoveryBlock<complex_t>>(is_oqpsk ? delay->output_stream : (d_post_costas_dc_blocking ? post_pll_dc->output_stream : pll->output_stream),
+        rec = std::make_shared<dsp::MMClockRecoveryBlock<complex_t>>(pll_stream,
                                                                      final_sps, d_clock_gain_omega, d_clock_mu, d_clock_gain_mu, d_clock_omega_relative_limit);
     }
 
@@ -164,10 +221,12 @@ namespace demod
             carrier_pll->start();
             carrier_dc->start();
         }
+        if (is_oqpsk2)
+            frac_delay->start();
         pll->start();
         if (d_post_costas_dc_blocking)
             post_pll_dc->start();
-        if (is_oqpsk)
+        if (is_oqpsk && !is_oqpsk2)
             delay->start();
         rec->start();
 
@@ -195,19 +254,36 @@ namespace demod
             // Update freq
             display_freq = dsp::rad_to_hz(pll->getFreq(), final_samplerate);
 
+            const complex_t *sym = rec->output_stream->readBuf;
+            float scale = is_soft ? d_soft_scale : (is_bpsk ? 50.0f : 100.0f);
+
+            // Soft output ("2" constellations) : normalize by the estimated
+            // signal amplitude so the soft bits keep LLR-proportional values
+            // over the whole int8 range, including at very low SNR.
+            if (is_soft && d_soft_llr)
+            {
+                float sig_db = snr_estimator.signal();
+                if (std::isfinite(sig_db))
+                {
+                    float sig_pwr = powf(10.0f, sig_db / 10.0f);
+                    if (sig_pwr > 1e-3f && sig_pwr < 1e3f)
+                        scale *= 1.0f / sqrtf(sig_pwr);
+                }
+            }
+
             if (is_bpsk) // BPSK Only uses the Q branch... So don't output useless data
             {
+#pragma omp simd
                 for (int i = 0; i < dat_size; i++)
-                {
-                    sym_buffer[i] = clamp(rec->output_stream->readBuf[i].real * 50);
-                }
+                    sym_buffer[i] = clamp(sym[i].real * scale);
             }
             else // Otherwise, for all other consts, we need both
             {
+#pragma omp simd
                 for (int i = 0; i < dat_size; i++)
                 {
-                    sym_buffer[i * 2] = clamp(rec->output_stream->readBuf[i].real * 100);
-                    sym_buffer[i * 2 + 1] = clamp(rec->output_stream->readBuf[i].imag * 100);
+                    sym_buffer[i * 2] = clamp(sym[i].real * scale);
+                    sym_buffer[i * 2 + 1] = clamp(sym[i].imag * scale);
                 }
             }
 
@@ -249,10 +325,12 @@ namespace demod
             carrier_pll->stop();
             carrier_dc->stop();
         }
+        if (is_oqpsk2)
+            frac_delay->stop();
         pll->stop();
         if (d_post_costas_dc_blocking)
             post_pll_dc->stop();
-        if (is_oqpsk)
+        if (is_oqpsk && !is_oqpsk2)
             delay->stop();
         rec->stop();
         rec->output_stream->stopReader();
@@ -268,7 +346,7 @@ namespace demod
 
     std::vector<std::string> PSKDemodModule::getParameters()
     {
-        std::vector<std::string> params = {"rrc_alpha", "rrc_taps", "pll_bw", "clock_gain_omega", "clock_mu", "clock_gain_mu", "clock_omega_relative_limit"};
+        std::vector<std::string> params = {"rrc_alpha", "rrc_taps", "pll_bw", "clock_gain_omega", "clock_mu", "clock_gain_mu", "clock_omega_relative_limit", "soft_scale", "soft_llr", "oqpsk_delay_i", "pll_acquire_bw", "pll_acquire_samples"};
         params.insert(params.end(), BaseDemodModule::getParameters().begin(), BaseDemodModule::getParameters().end());
         return params;
     }

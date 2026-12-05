@@ -5,6 +5,7 @@
 #include "common/dsp/pll/costas_loop.h"
 #include "common/dsp/clock_recovery/clock_recovery_mm.h"
 #include "common/dsp/demod/delay_one_imag.h"
+#include "common/dsp/demod/fractional_delay.h"
 #include "common/dsp/pll/pll_carrier_tracking.h"
 
 namespace demod
@@ -18,16 +19,22 @@ namespace demod
         std::shared_ptr<dsp::CostasLoopBlock> pll;
         std::shared_ptr<dsp::CorrectIQBlock<complex_t>> post_pll_dc;
         std::shared_ptr<dsp::DelayOneImagBlock> delay;
+        std::shared_ptr<dsp::FractionalDelayBlock> frac_delay;
         std::shared_ptr<dsp::MMClockRecoveryBlock<complex_t>> rec;
 
         std::string constellation_type;
-        bool is_bpsk, is_oqpsk;
+        bool is_bpsk, is_oqpsk, is_oqpsk2, is_soft;
 
         float d_rrc_alpha;
         int d_rrc_taps = 31;
         float d_loop_bw;
         bool d_post_costas_dc_blocking = false;
         bool d_has_carrier = false;
+
+        // Soft (LLR-proportional) output for the "2" constellation variants
+        bool d_soft_llr = false;
+        float d_soft_scale = 100.0f;
+        bool d_oqpsk_delay_i = false;
 
         float d_clock_gain_omega = pow(8.7e-3, 2) / 4.0;
         float d_clock_mu = 0.5f;

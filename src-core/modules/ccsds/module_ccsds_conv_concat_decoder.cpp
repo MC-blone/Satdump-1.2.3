@@ -45,7 +45,7 @@ namespace ccsds
         d_oqpsk_mode = false;
 
         // Get constellation
-        if (d_constellation_str == "bpsk")
+        if (d_constellation_str == "bpsk" || d_constellation_str == "bpsk2")
         {
             d_constellation = dsp::BPSK;
             d_bpsk_90 = false;
@@ -55,9 +55,9 @@ namespace ccsds
             d_constellation = dsp::BPSK;
             d_bpsk_90 = true;
         }
-        else if (d_constellation_str == "qpsk")
+        else if (d_constellation_str == "qpsk" || d_constellation_str == "qpsk2")
             d_constellation = dsp::QPSK;
-        else if (d_constellation_str == "oqpsk")
+        else if (d_constellation_str == "oqpsk" || d_constellation_str == "oqpsk2")
         {
             d_constellation = dsp::QPSK;
             d_oqpsk_mode = true;

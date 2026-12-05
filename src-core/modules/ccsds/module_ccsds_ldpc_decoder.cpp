@@ -26,11 +26,11 @@ namespace ccsds
           d_cadu_bytes(ceil(d_cadu_size / 8.0)) // If we can't use complete bytes, add one and padding
     {
         // Get constellation
-        if (d_constellation_str == "bpsk")
+        if (d_constellation_str == "bpsk" || d_constellation_str == "bpsk2")
             d_constellation = dsp::BPSK;
-        else if (d_constellation_str == "qpsk")
+        else if (d_constellation_str == "qpsk" || d_constellation_str == "qpsk2")
             d_constellation = dsp::QPSK;
-        else if (d_constellation_str == "oqpsk")
+        else if (d_constellation_str == "oqpsk" || d_constellation_str == "oqpsk2")
             d_constellation = dsp::OQPSK;
         else
             throw satdump_exception("CCSDS LDPC Decoder : invalid constellation type!");

@@ -17,10 +17,15 @@ void M2M4SNREstimator::update(complex_t *input, int size)
 {
     for (int i = 0; i < size; i++)
     {
-        float y1 = abs((std::complex<float>)input[i]) * abs((std::complex<float>)input[i]);
-        d_y1 = d_alpha * y1 + d_beta * d_y1;
+        // Work directly on the components: avoids 6 sqrt + std::complex
+        // conversions per sample. This estimator runs on every demodulated
+        // buffer, so it is worth keeping it branch-free and cheap.
+        float re = input[i].real;
+        float im = input[i].imag;
+        float y1 = re * re + im * im;
+        float y2 = y1 * y1;
 
-        float y2 = abs((std::complex<float>)input[i]) * abs((std::complex<float>)input[i]) * abs((std::complex<float>)input[i]) * abs((std::complex<float>)input[i]);
+        d_y1 = d_alpha * y1 + d_beta * d_y1;
         d_y2 = d_alpha * y2 + d_beta * d_y2;
     }
 
