@@ -37,10 +37,25 @@ void PlutoSDRSource::set_gains()
     if (is_open && is_started)
     {
         iio_channel_attr_write(iio_device_find_channel(phy, "voltage0", false), "gain_control_mode", pluto_gain_mode[gain_mode]);
+#ifdef __ANDROID__
+        // Android 2.0 PlutoSDR logic: AD936x accepts -3 through 71.
+        iio_channel_attr_write_longlong(iio_device_find_channel(phy, "voltage0", false), "hardwaregain", round(gain - 2));
+#else
         iio_channel_attr_write_longlong(iio_device_find_channel(phy, "voltage0", false), "hardwaregain", round(gain));
+#endif
         logger->debug("Set PlutoSDR gain to %d, mode %s", gain, pluto_gain_mode[gain_mode]);
     }
 }
+
+#ifdef __ANDROID__
+void PlutoSDRSource::set_bandwidth()
+{
+    int set_to = manual_bandwidth ? bandwidth_widget.get_value() : samplerate_widget.get_value();
+    iio_channel_attr_write_longlong(iio_device_find_channel(phy, "voltage0", false), "rf_bandwidth", set_to);
+
+    logger->debug("Set PlutoSDR filter bandwidth to %d", set_to);
+}
+#endif
 
 void PlutoSDRSource::set_settings(nlohmann::json settings)
 {
@@ -50,12 +65,20 @@ void PlutoSDRSource::set_settings(nlohmann::json settings)
     gain_mode = getValueOrDefault(d_settings["gain_mode"], gain_mode);
     ip_address = getValueOrDefault(d_settings["ip_address"], ip_address);
     auto_reconnect = getValueOrDefault(d_settings["auto_reconnect"], auto_reconnect);
+#ifdef __ANDROID__
+    manual_bandwidth = getValueOrDefault(d_settings["manual_bw"], manual_bandwidth);
+    bandwidth_widget.set_value(getValueOrDefault(d_settings["manual_bw_value"], samplerate_widget.get_value()));
+    ip_port = getValueOrDefault(d_settings["ip_port"], ip_port);
+#endif
     iq_mode = getValueOrDefault(d_settings["iq_mode"], iq_mode);
     rf_input = getValueOrDefault(d_settings["rf_input"], rf_input);
     if (is_open && is_started)
     {
         set_rfinput();
         set_gains();
+#ifdef __ANDROID__
+        set_bandwidth();
+#endif
     }
 }
 
@@ -65,6 +88,11 @@ nlohmann::json PlutoSDRSource::get_settings()
     d_settings["gain_mode"] = gain_mode;
     d_settings["ip_address"] = ip_address;
     d_settings["auto_reconnect"] = auto_reconnect;
+#ifdef __ANDROID__
+    d_settings["manual_bw"] = manual_bandwidth;
+    d_settings["manual_bw_value"] = bandwidth_widget.get_value();
+    d_settings["ip_port"] = ip_port;
+#endif
     d_settings["iq_mode"] = iq_mode;
     d_settings["rf_input"] = rf_input;
     return d_settings;
@@ -84,6 +112,14 @@ void PlutoSDRSource::open()
         available_samplerates.push_back(sr);
 
     samplerate_widget.set_list(available_samplerates, true);
+
+#ifdef __ANDROID__
+    std::vector<double> available_bandwidths;
+    for (int bw = 1000000; bw <= 52000000; bw += 500000)
+        available_bandwidths.push_back(bw);
+
+    bandwidth_widget.set_list(available_bandwidths, true, "Hz");
+#endif
 }
 
 void PlutoSDRSource::start()
@@ -125,6 +161,9 @@ void PlutoSDRSource::drawControlUI()
     if (!is_usb)
     {
         RImGui::InputText("Address", &ip_address);
+#ifdef __ANDROID__
+        ImGui::InputInt("Port", &ip_port);
+#endif
         RImGui::Checkbox("Auto-Reconnect", &auto_reconnect);
     }
     if (RImGui::Combo("IQ Mode", &iq_mode, "CS16\0CS8\0"))
@@ -148,6 +187,16 @@ void PlutoSDRSource::drawControlUI()
 
     if (RImGui::Combo("Gain Mode", &gain_mode, "Manual\0Fast Attack\0Slow Attack\0Hybrid\0"))
         set_gains();
+
+#ifdef __ANDROID__
+    // Bandwidth Filter
+    bool bw_update = RImGui::Checkbox("Manual Bandwidth", &manual_bandwidth);
+    if (manual_bandwidth)
+        bw_update = bw_update || bandwidth_widget.render();
+
+    if (bw_update && is_started)
+        set_bandwidth();
+#endif
 }
 
 void PlutoSDRSource::set_samplerate(uint64_t samplerate)
@@ -167,6 +216,31 @@ std::vector<dsp::SourceDescriptor> PlutoSDRSource::getAvailableSources()
 
     results.push_back({"plutosdr", "PlutoSDR IP", "0", false});
 
+#ifdef __ANDROID__
+    // Android's libiio in SatDump 1.2.3 only builds the USB scan backend.
+    // Scanning "usb:ip" makes libiio fail the whole scan with -ENODEV because
+    // "ip" requires DNS-SD, so no USB device is ever returned. Scan USB only.
+    iio_scan_context *scan_ctx = iio_create_scan_context("usb", 0);
+    if (scan_ctx)
+    {
+        struct iio_context_info **info = NULL;
+        ssize_t ret = iio_scan_context_get_info_list(scan_ctx, &info);
+
+        if (ret > 0)
+            for (int contextidx = 0; contextidx < ret; contextidx++)
+            {
+                // Get dev info
+                const char *dev_id = iio_context_info_get_uri(info[contextidx]);
+                logger->trace("Context %s", dev_id);
+
+                std::string dev_str = "PlutoSDR " + std::string(dev_id);
+                results.push_back({"plutosdr", dev_str, std::string(dev_id)});
+            }
+
+        iio_context_info_list_free(info);
+        iio_scan_context_destroy(scan_ctx);
+    }
+#else
     // Try to find local USB devices
     iio_scan_context *scan_ctx = iio_create_scan_context("usb:ip", 0);
     struct iio_context_info **info;
@@ -189,6 +263,7 @@ std::vector<dsp::SourceDescriptor> PlutoSDRSource::getAvailableSources()
         }
 
     iio_scan_context_destroy(scan_ctx);
+#endif
 
     return results;
 }
@@ -204,8 +279,16 @@ void PlutoSDRSource::sdr_startup()
     }
     else
     {
+#ifdef __ANDROID__
+        std::string uri = "ip:" + ip_address;
+        if (ip_address.find(':') == std::string::npos)
+            uri += ":" + std::to_string(ip_port);
+        logger->trace("Using PlutoSDR IP Address " + ip_address + " Port " + std::to_string(ip_port));
+        ctx = iio_create_context_from_uri(uri.c_str());
+#else
         logger->trace("Using PlutoSDR IP Address " + ip_address);
         ctx = iio_create_context_from_uri(std::string("ip:" + ip_address).c_str());
+#endif
     }
 
     if (ctx == NULL)
@@ -236,4 +319,7 @@ void PlutoSDRSource::sdr_startup()
     set_frequency(d_frequency);
     set_rfinput();
     set_gains();
+#ifdef __ANDROID__
+    set_bandwidth();
+#endif
 }

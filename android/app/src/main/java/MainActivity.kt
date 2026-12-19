@@ -8,6 +8,8 @@ import android.view.inputmethod.InputMethodManager
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedText
+import android.view.inputmethod.ExtractedTextRequest
 import java.util.concurrent.LinkedBlockingQueue
 import android.util.Log
 import android.content.res.AssetManager
@@ -23,6 +25,8 @@ import android.support.v4.content.PermissionChecker
 import android.support.v4.app.ActivityCompat
 
 import android.content.BroadcastReceiver
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.IntentFilter
 
 import android.view.View
@@ -56,8 +60,38 @@ fun Intent?.getFilePathDir(context: Context): String {
     } ?: ""
 }
 
+data class ImGuiInputState(
+    val text: String,
+    val selectionStart: Int,
+    val selectionEnd: Int,
+    val cursor: Int
+)
+
+private const val INPUT_KEY_BACKSPACE = -1
+private const val INPUT_KEY_DELETE = -2
+private const val INPUT_KEY_LEFT = -3
+private const val INPUT_KEY_RIGHT = -4
+private const val INPUT_KEY_UP = -5
+private const val INPUT_KEY_DOWN = -6
+private const val INPUT_KEY_HOME = -7
+private const val INPUT_KEY_END = -8
+private const val INPUT_KEY_ENTER = -9
+private const val INPUT_KEY_TAB = -10
+
+private const val INPUT_CMD_SELECT_ALL = -20
+private const val INPUT_CMD_COPY = -21
+private const val INPUT_CMD_CUT = -22
+private const val INPUT_CMD_PASTE = -23
+private const val INPUT_CMD_UNDO = -24
+private const val INPUT_CMD_REDO = -25
+private const val INPUT_CMD_SET_SELECTION = -26
+
 class SatDumpEditText : EditText {
     var onChar: ((Int) -> Unit)? = null
+
+    // Snapshot of the active ImGui InputText state, maintained by native code.
+    @Volatile
+    var imguiState: ImGuiInputState? = null
 
     constructor(context: Context) : super(context)
     constructor(context: Context, attrs: AttributeSet?) : super(context, attrs)
@@ -67,9 +101,79 @@ class SatDumpEditText : EditText {
         if (text == null) return
         var i = 0
         while (i < text.length) {
-            onChar?.invoke(text[i].toInt())
-            i++
+            val codePoint = Character.codePointAt(text, i)
+            onChar?.invoke(codePoint)
+            i += Character.charCount(codePoint)
         }
+    }
+
+    private fun mapKeyCode(keyCode: Int): Int? {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DEL -> INPUT_KEY_BACKSPACE
+            KeyEvent.KEYCODE_FORWARD_DEL -> INPUT_KEY_DELETE
+            KeyEvent.KEYCODE_DPAD_LEFT -> INPUT_KEY_LEFT
+            KeyEvent.KEYCODE_DPAD_RIGHT -> INPUT_KEY_RIGHT
+            KeyEvent.KEYCODE_DPAD_UP -> INPUT_KEY_UP
+            KeyEvent.KEYCODE_DPAD_DOWN -> INPUT_KEY_DOWN
+            KeyEvent.KEYCODE_MOVE_HOME -> INPUT_KEY_HOME
+            KeyEvent.KEYCODE_MOVE_END -> INPUT_KEY_END
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> INPUT_KEY_ENTER
+            KeyEvent.KEYCODE_TAB -> INPUT_KEY_TAB
+            KeyEvent.KEYCODE_CUT -> INPUT_CMD_CUT
+            KeyEvent.KEYCODE_COPY -> INPUT_CMD_COPY
+            KeyEvent.KEYCODE_PASTE -> INPUT_CMD_PASTE
+            else -> null
+        }
+    }
+
+    private fun consumeKeyEvent(event: KeyEvent): Boolean {
+        val code = mapKeyCode(event.keyCode) ?: return false
+        if (event.action == KeyEvent.ACTION_DOWN)
+            onChar?.invoke(code)
+        return true
+    }
+
+    private fun contextMenuCommand(id: Int): Int {
+        return when (id) {
+            android.R.id.selectAll -> INPUT_CMD_SELECT_ALL
+            android.R.id.copy -> INPUT_CMD_COPY
+            android.R.id.cut -> INPUT_CMD_CUT
+            android.R.id.paste -> INPUT_CMD_PASTE
+            android.R.id.undo -> INPUT_CMD_UNDO
+            android.R.id.redo -> INPUT_CMD_REDO
+            else -> 0
+        }
+    }
+
+    private fun queueCommand(command: Int) {
+        if (command == INPUT_CMD_SELECT_ALL) {
+            imguiState?.let { state ->
+                imguiState = state.copy(
+                    selectionStart = 0,
+                    selectionEnd = state.text.length,
+                    cursor = state.text.length
+                )
+            }
+        }
+        onChar?.invoke(command)
+    }
+
+    private fun queueDelete(beforeLength: Int, afterLength: Int): Boolean {
+        if (beforeLength > 0) {
+            var i = 0
+            while (i < beforeLength) {
+                onChar?.invoke(INPUT_KEY_BACKSPACE)
+                i++
+            }
+        }
+        if (afterLength > 0) {
+            var i = 0
+            while (i < afterLength) {
+                onChar?.invoke(INPUT_KEY_DELETE)
+                i++
+            }
+        }
+        return true
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
@@ -89,48 +193,89 @@ class SatDumpEditText : EditText {
                 return true
             }
 
-            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                var i = 0
-                while (i < beforeLength) {
-                    onChar?.invoke(8)
-                    i++
+            override fun getSelectedText(flags: Int): CharSequence? {
+                val state = imguiState ?: return null
+                val a = minOf(state.selectionStart, state.selectionEnd).coerceIn(0, state.text.length)
+                val b = maxOf(state.selectionStart, state.selectionEnd).coerceIn(0, state.text.length)
+                return if (a == b) null else state.text.substring(a, b)
+            }
+
+            override fun getExtractedText(request: ExtractedTextRequest?, flags: Int): ExtractedText? {
+                val state = imguiState ?: return null
+                val extracted = ExtractedText()
+                extracted.text = state.text
+                extracted.startOffset = 0
+                extracted.partialStartOffset = -1
+                extracted.partialEndOffset = -1
+                extracted.selectionStart = state.selectionStart.coerceIn(0, state.text.length)
+                extracted.selectionEnd = state.selectionEnd.coerceIn(0, state.text.length)
+                extracted.cursor = state.cursor.coerceIn(0, state.text.length)
+                return extracted
+            }
+
+            override fun getTextBeforeCursor(length: Int, flags: Int): CharSequence? {
+                val state = imguiState ?: return null
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val start = if (length <= 0) 0 else maxOf(0, cursor - length)
+                return state.text.substring(start, cursor)
+            }
+
+            override fun getTextAfterCursor(length: Int, flags: Int): CharSequence? {
+                val state = imguiState ?: return null
+                val cursor = state.cursor.coerceIn(0, state.text.length)
+                val end = if (length <= 0) state.text.length else minOf(state.text.length, cursor + length)
+                return state.text.substring(cursor, end)
+            }
+
+            override fun setSelection(start: Int, end: Int): Boolean {
+                val state = imguiState
+                if (state != null) {
+                    val s = start.coerceIn(0, state.text.length)
+                    val e = end.coerceIn(0, state.text.length)
+                    imguiState = state.copy(selectionStart = s, selectionEnd = e, cursor = e)
                 }
+                onChar?.invoke(INPUT_CMD_SET_SELECTION)
+                onChar?.invoke(start)
+                onChar?.invoke(end)
                 return true
+            }
+
+            override fun performContextMenuAction(id: Int): Boolean {
+                val command = contextMenuCommand(id)
+                if (command != 0) {
+                    queueCommand(command)
+                    return true
+                }
+                return false
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                return queueDelete(beforeLength, afterLength)
+            }
+
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                return queueDelete(beforeLength, afterLength)
             }
 
             override fun sendKeyEvent(event: KeyEvent?): Boolean {
                 if (event == null) return false
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    if (handleKey(event.keyCode)) return true
-                }
-                return false
+                return consumeKeyEvent(event)
             }
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.action == KeyEvent.ACTION_DOWN) {
-            if (handleKey(event.keyCode)) return true
-        }
+        if (consumeKeyEvent(event)) return true
         return super.dispatchKeyEvent(event)
     }
 
-    private fun handleKey(keyCode: Int): Boolean {
-        when (keyCode) {
-            KeyEvent.KEYCODE_DEL, KeyEvent.KEYCODE_FORWARD_DEL -> {
-                onChar?.invoke(8)
-                return true
-            }
-            KeyEvent.KEYCODE_ENTER -> {
-                onChar?.invoke(10)
-                return true
-            }
-            KeyEvent.KEYCODE_TAB -> {
-                onChar?.invoke(9)
-                return true
-            }
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        val command = contextMenuCommand(id)
+        if (command != 0) {
+            queueCommand(command)
+            return true
         }
-        return false
+        return super.onTextContextMenuItem(id)
     }
 }
 
@@ -158,6 +303,7 @@ class MainActivity : NativeActivity() {
     }
 
     public var mLayout: ViewGroup? = null
+    @Volatile
     public var editText: SatDumpEditText? = null
 
     private var unicodeCharacterQueue: LinkedBlockingQueue<Int> = LinkedBlockingQueue()
@@ -406,6 +552,35 @@ class MainActivity : NativeActivity() {
 
     fun pollUnicodeChar(): Int {
         return unicodeCharacterQueue.poll() ?: 0
+    }
+
+    // Called from the native render thread to expose the active ImGui InputText
+    // state to the Android InputConnection layer.
+    fun updateImGuiInputState(text: String, selectionStart: Int, selectionEnd: Int, cursor: Int) {
+        editText?.imguiState = ImGuiInputState(text, selectionStart, selectionEnd, cursor)
+    }
+
+    fun getClipboardText(): String {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = clipboard.primaryClip
+            if (clip == null || clip.itemCount == 0)
+                ""
+            else
+                clip.getItemAt(0).coerceToText(this)?.toString() ?: ""
+        } catch (e: Throwable) {
+            Log.w(TAG, "Clipboard read failed: " + e.message)
+            ""
+        }
+    }
+
+    fun setClipboardText(text: String) {
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("SatDump", text))
+        } catch (e: Throwable) {
+            Log.w(TAG, "Clipboard write failed: " + e.message)
+        }
     }
 
     public fun extractFile(aman: AssetManager, local: String, rsrc: String): Int {

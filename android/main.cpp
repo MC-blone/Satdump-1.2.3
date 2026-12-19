@@ -6,6 +6,9 @@
 #include "logger.h"
 #include "init.h"
 #include "loader/loader.h"
+#include "imgui/imgui_internal.h"
+#include <algorithm>
+#include <string>
 
 // Data
 EGLDisplay g_EglDisplay = EGL_NO_DISPLAY;
@@ -17,11 +20,36 @@ extern struct android_app *g_App;
 extern std::string android_plugins_dir;
 bool was_init = false;
 
+// Keep these values in sync with MainActivity.kt.
+enum AndroidInputCode : int
+{
+    ANDROID_INPUT_BACKSPACE = -1,
+    ANDROID_INPUT_DELETE = -2,
+    ANDROID_INPUT_LEFT = -3,
+    ANDROID_INPUT_RIGHT = -4,
+    ANDROID_INPUT_UP = -5,
+    ANDROID_INPUT_DOWN = -6,
+    ANDROID_INPUT_HOME = -7,
+    ANDROID_INPUT_END = -8,
+    ANDROID_INPUT_ENTER = -9,
+    ANDROID_INPUT_TAB = -10,
+    ANDROID_INPUT_SELECT_ALL = -20,
+    ANDROID_INPUT_COPY = -21,
+    ANDROID_INPUT_CUT = -22,
+    ANDROID_INPUT_PASTE = -23,
+    ANDROID_INPUT_UNDO = -24,
+    ANDROID_INPUT_REDO = -25,
+    ANDROID_INPUT_SET_SELECTION = -26
+};
+
 // Forward declarations of helper functions
 static int ShowSoftKeyboardInput();
 static int HideSoftKeyboardInput();
 static int PollUnicodeChars();
 static int GetAssetData(const char *filename, void **out_data);
+static const char *AndroidGetClipboardText(void *user_data);
+static void AndroidSetClipboardText(void *user_data, const char *text);
+static void UpdateImGuiInputStateCache();
 void bindImageTextureFunctions();
 
 void init(struct android_app *app)
@@ -77,6 +105,11 @@ void init(struct android_app *app)
 
         // Disable loading/saving of .ini file from disk.
         io.IniFilename = NULL;
+
+        // Use the Android system clipboard for copy/paste, including the soft keyboard.
+        io.GetClipboardTextFn = AndroidGetClipboardText;
+        io.SetClipboardTextFn = AndroidSetClipboardText;
+        io.ClipboardUserData = nullptr;
     }
 
     // Setup Platform/Renderer backends
@@ -136,6 +169,9 @@ void tick()
 
     // Rendering
     satdump::renderMainUI();
+
+    // Expose the current ImGui InputText state to the Android InputConnection.
+    UpdateImGuiInputStateCache();
 }
 
 void shutdown()
@@ -374,7 +410,329 @@ static int HideSoftKeyboardInput()
 
 // Unfortunately, the native KeyEvent implementation has no getUnicodeChar() function.
 // Therefore, we implement the processing of KeyEvents in MainActivity.kt and poll
-// the resulting Unicode characters here via JNI and send them to Dear ImGui.
+// the resulting Unicode characters / edit commands here via JNI.
+static bool AttachJavaEnv(JavaVM *vm, JNIEnv **env, bool *attached)
+{
+    *attached = false;
+    if (vm == nullptr)
+        return false;
+
+    jint ret = vm->GetEnv((void **)env, JNI_VERSION_1_6);
+    if (ret == JNI_OK)
+        return true;
+    if (ret != JNI_EDETACHED)
+        return false;
+
+    if (vm->AttachCurrentThread(env, NULL) != JNI_OK)
+        return false;
+
+    *attached = true;
+    return true;
+}
+
+static const char *AndroidGetClipboardText(void *user_data)
+{
+    (void)user_data;
+    static std::string clipboard_text;
+    clipboard_text.clear();
+
+    if (!g_App || !g_App->activity)
+        return clipboard_text.c_str();
+
+    JavaVM *vm = g_App->activity->vm;
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    if (!AttachJavaEnv(vm, &env, &attached))
+        return clipboard_text.c_str();
+
+    jclass activity_class = env->GetObjectClass(g_App->activity->clazz);
+    if (activity_class != nullptr)
+    {
+        jmethodID method_id = env->GetMethodID(activity_class, "getClipboardText", "()Ljava/lang/String;");
+        if (method_id != nullptr)
+        {
+            jstring clipboard = (jstring)env->CallObjectMethod(g_App->activity->clazz, method_id);
+            if (clipboard != nullptr)
+            {
+                const char *chars = env->GetStringUTFChars(clipboard, nullptr);
+                if (chars != nullptr)
+                {
+                    clipboard_text = chars;
+                    env->ReleaseStringUTFChars(clipboard, chars);
+                }
+                env->DeleteLocalRef(clipboard);
+            }
+        }
+        env->DeleteLocalRef(activity_class);
+    }
+
+    if (attached)
+        vm->DetachCurrentThread();
+
+    return clipboard_text.c_str();
+}
+
+static void AndroidSetClipboardText(void *user_data, const char *text)
+{
+    (void)user_data;
+    if (!g_App || !g_App->activity || text == nullptr)
+        return;
+
+    JavaVM *vm = g_App->activity->vm;
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    if (!AttachJavaEnv(vm, &env, &attached))
+        return;
+
+    jclass activity_class = env->GetObjectClass(g_App->activity->clazz);
+    if (activity_class != nullptr)
+    {
+        jmethodID method_id = env->GetMethodID(activity_class, "setClipboardText", "(Ljava/lang/String;)V");
+        if (method_id != nullptr)
+        {
+            jstring clipboard = env->NewStringUTF(text);
+            if (clipboard != nullptr)
+            {
+                env->CallVoidMethod(g_App->activity->clazz, method_id, clipboard);
+                env->DeleteLocalRef(clipboard);
+            }
+        }
+        env->DeleteLocalRef(activity_class);
+    }
+
+    if (attached)
+        vm->DetachCurrentThread();
+}
+
+static ImGuiInputTextState *GetActiveInputTextState()
+{
+    ImGuiID active_id = ImGui::GetActiveID();
+    if (active_id == 0)
+        return nullptr;
+    return ImGui::GetInputTextState(active_id);
+}
+
+static void CopyInputToClipboard(bool cut)
+{
+    ImGuiInputTextState *state = GetActiveInputTextState();
+    if (state == nullptr || state->TextW.Data == nullptr)
+        return;
+
+    const bool has_selection = state->HasSelection();
+    int start = has_selection ? std::min(state->Stb.select_start, state->Stb.select_end) : 0;
+    int end = has_selection ? std::max(state->Stb.select_start, state->Stb.select_end) : state->CurLenW;
+
+    int utf8_size = ImTextCountUtf8BytesFromStr(state->TextW.Data + start, state->TextW.Data + end) + 1;
+    std::string utf8((size_t)utf8_size, '\0');
+    ImTextStrToUtf8(utf8.data(), utf8_size, state->TextW.Data + start, state->TextW.Data + end);
+    ImGui::SetClipboardText(utf8.c_str());
+
+    if (cut)
+    {
+        if (!has_selection)
+            state->SelectAll();
+        // STB_TEXTEDIT_K_DELETE (same value used by imgui_widgets.cpp)
+        state->OnKeyPressed(0x200008);
+    }
+}
+
+static void PasteClipboardToInput()
+{
+    const char *clipboard = ImGui::GetClipboardText();
+    if (clipboard == nullptr)
+        return;
+
+    ImGuiIO &io = ImGui::GetIO();
+    const char *s = clipboard;
+    while (*s)
+    {
+        unsigned int c = 0;
+        int consumed = ImTextCharFromUtf8(&c, s, nullptr);
+        if (consumed <= 0)
+            break;
+        s += consumed;
+        if (c != 0)
+            io.AddInputCharacter(c);
+    }
+}
+
+static void SetInputSelection(int start, int end)
+{
+    ImGuiInputTextState *state = GetActiveInputTextState();
+    if (state == nullptr)
+        return;
+
+    start = std::max(0, std::min(start, state->CurLenW));
+    end = std::max(0, std::min(end, state->CurLenW));
+    state->Stb.select_start = start;
+    state->Stb.select_end = end;
+    state->Stb.cursor = end;
+    state->CursorFollow = true;
+    state->CursorAnimReset();
+}
+
+static void SendInputKeyPress(ImGuiIO &io, ImGuiKey key)
+{
+    io.AddKeyEvent(key, true);
+    io.AddKeyEvent(key, false);
+}
+
+static void HandleInputCommand(int code, ImGuiIO &io)
+{
+    switch (code)
+    {
+    case ANDROID_INPUT_BACKSPACE:
+        SendInputKeyPress(io, ImGuiKey_Backspace);
+        break;
+    case ANDROID_INPUT_DELETE:
+        SendInputKeyPress(io, ImGuiKey_Delete);
+        break;
+    case ANDROID_INPUT_LEFT:
+        SendInputKeyPress(io, ImGuiKey_LeftArrow);
+        break;
+    case ANDROID_INPUT_RIGHT:
+        SendInputKeyPress(io, ImGuiKey_RightArrow);
+        break;
+    case ANDROID_INPUT_UP:
+        SendInputKeyPress(io, ImGuiKey_UpArrow);
+        break;
+    case ANDROID_INPUT_DOWN:
+        SendInputKeyPress(io, ImGuiKey_DownArrow);
+        break;
+    case ANDROID_INPUT_HOME:
+        SendInputKeyPress(io, ImGuiKey_Home);
+        break;
+    case ANDROID_INPUT_END:
+        SendInputKeyPress(io, ImGuiKey_End);
+        break;
+    case ANDROID_INPUT_ENTER:
+        SendInputKeyPress(io, ImGuiKey_Enter);
+        break;
+    case ANDROID_INPUT_TAB:
+        io.AddInputCharacter('\t');
+        break;
+    case ANDROID_INPUT_SELECT_ALL:
+    {
+        ImGuiInputTextState *state = GetActiveInputTextState();
+        if (state != nullptr)
+        {
+            state->SelectAll();
+            state->CursorFollow = true;
+            state->CursorAnimReset();
+        }
+        break;
+    }
+    case ANDROID_INPUT_COPY:
+        CopyInputToClipboard(false);
+        break;
+    case ANDROID_INPUT_CUT:
+        CopyInputToClipboard(true);
+        break;
+    case ANDROID_INPUT_PASTE:
+        PasteClipboardToInput();
+        break;
+    case ANDROID_INPUT_UNDO:
+    {
+        ImGuiInputTextState *state = GetActiveInputTextState();
+        if (state != nullptr)
+        {
+            // STB_TEXTEDIT_K_UNDO
+            state->OnKeyPressed(0x20000A);
+            state->ClearSelection();
+        }
+        break;
+    }
+    case ANDROID_INPUT_REDO:
+    {
+        ImGuiInputTextState *state = GetActiveInputTextState();
+        if (state != nullptr)
+        {
+            // STB_TEXTEDIT_K_REDO
+            state->OnKeyPressed(0x20000B);
+            state->ClearSelection();
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+static void CallUpdateImGuiInputState(const ImWchar *text, int text_length, int selection_start, int selection_end, int cursor)
+{
+    if (!g_App || !g_App->activity)
+        return;
+
+    JavaVM *vm = g_App->activity->vm;
+    JNIEnv *env = nullptr;
+    bool attached = false;
+    if (!AttachJavaEnv(vm, &env, &attached))
+        return;
+
+    jclass activity_class = env->GetObjectClass(g_App->activity->clazz);
+    if (activity_class != nullptr)
+    {
+        jmethodID method_id = env->GetMethodID(activity_class, "updateImGuiInputState", "(Ljava/lang/String;III)V");
+        if (method_id != nullptr)
+        {
+            jstring jtext = nullptr;
+            if (text != nullptr && text_length > 0)
+                jtext = env->NewString(reinterpret_cast<const jchar *>(text), text_length);
+            else
+                jtext = env->NewStringUTF("");
+            if (jtext != nullptr)
+            {
+                env->CallVoidMethod(g_App->activity->clazz, method_id, jtext, selection_start, selection_end, cursor);
+                env->DeleteLocalRef(jtext);
+            }
+        }
+        env->DeleteLocalRef(activity_class);
+    }
+
+    if (attached)
+        vm->DetachCurrentThread();
+}
+
+static void UpdateImGuiInputStateCache()
+{
+    static bool was_active = false;
+    static ImGuiID last_id = 0;
+    static int last_length = -1;
+    static int last_cursor = -1;
+    static int last_select_start = -1;
+    static int last_select_end = -1;
+
+    ImGuiInputTextState *state = GetActiveInputTextState();
+    if (state == nullptr)
+    {
+        if (was_active)
+        {
+            CallUpdateImGuiInputState(nullptr, 0, 0, 0, 0);
+            was_active = false;
+            last_id = 0;
+            last_length = -1;
+            last_cursor = -1;
+            last_select_start = -1;
+            last_select_end = -1;
+        }
+        return;
+    }
+
+    bool changed = !was_active || last_id != state->ID || state->Edited ||
+                   last_length != state->CurLenW || last_cursor != state->Stb.cursor ||
+                   last_select_start != state->Stb.select_start || last_select_end != state->Stb.select_end;
+    if (!changed)
+        return;
+
+    CallUpdateImGuiInputState(state->TextW.Data, state->CurLenW, state->Stb.select_start, state->Stb.select_end, state->Stb.cursor);
+    was_active = true;
+    last_id = state->ID;
+    last_length = state->CurLenW;
+    last_cursor = state->Stb.cursor;
+    last_select_start = state->Stb.select_start;
+    last_select_end = state->Stb.select_end;
+}
+
 static int PollUnicodeChars()
 {
     JavaVM *java_vm = g_App->activity->vm;
@@ -396,18 +754,25 @@ static int PollUnicodeChars()
     if (method_id == NULL)
         return -4;
 
-    // Send the actual characters to Dear ImGui
+    // Send the actual characters / commands to Dear ImGui
     ImGuiIO &io = ImGui::GetIO();
     jint unicode_character;
     while ((unicode_character = java_env->CallIntMethod(g_App->activity->clazz, method_id)) != 0)
     {
-        if (unicode_character == 0x08) // BackSpace
+        if (unicode_character > 0)
         {
-            io.AddKeyEvent(ImGuiKey_Backspace, true);
-            io.AddKeyEvent(ImGuiKey_Backspace, false);
+            io.AddInputCharacter((unsigned int)unicode_character);
+        }
+        else if (unicode_character == ANDROID_INPUT_SET_SELECTION)
+        {
+            jint start = java_env->CallIntMethod(g_App->activity->clazz, method_id);
+            jint end = java_env->CallIntMethod(g_App->activity->clazz, method_id);
+            SetInputSelection((int)start, (int)end);
         }
         else
-            io.AddInputCharacter(unicode_character);
+        {
+            HandleInputCommand((int)unicode_character, io);
+        }
     }
 
     jni_return = java_vm->DetachCurrentThread();
