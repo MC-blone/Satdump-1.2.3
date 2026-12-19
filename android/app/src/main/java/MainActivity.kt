@@ -209,7 +209,6 @@ class SatDumpEditText : EditText {
                 extracted.partialEndOffset = -1
                 extracted.selectionStart = state.selectionStart.coerceIn(0, state.text.length)
                 extracted.selectionEnd = state.selectionEnd.coerceIn(0, state.text.length)
-                extracted.cursor = state.cursor.coerceIn(0, state.text.length)
                 return extracted
             }
 
