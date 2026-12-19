@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SatDump 青春版</title>
+  <title>SatDump 青春版 / Youth Edition</title>
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
@@ -11,17 +11,46 @@
     <!-- 侧边栏 -->
     <aside class="sidebar">
       <div class="brand">
-        <h1>SatDump<span>青春版</span></h1>
+        <h1>SatDump<span class="lang-zh">青春版</span><span class="lang-en" hidden>Youth Edition</span></h1>
       </div>
-      <nav>
-        <a href="#" data-page="home" class="nav-link active">首页 / Home</a>
-        <a href="#" data-page="download" class="nav-link">下载 / Download</a>
-        <a href="https://github.com/MC-blone/Satdump-1.2.3" target="_blank" rel="noopener">GitHub</a>
-        <a href="#" data-page="about" class="nav-link">关于 / About</a>
+      <nav aria-label="Sidebar">
+        <a href="https://www.satdump.org/index.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">首页</span><span class="lang-en" hidden>Home</span>
+        </a>
+        <a href="https://www.satdump.org/about.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">什么是 SatDump？</span><span class="lang-en" hidden>What is SatDump?</span>
+        </a>
+        <a href="#page-download" data-page="download" class="nav-link">
+          <span class="lang-zh">下载</span><span class="lang-en" hidden>Download</span>
+        </a>
+        <a href="https://www.satdump.org/getting-started.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">入门</span><span class="lang-en" hidden>Getting Started</span>
+        </a>
+        <a href="https://docs.satdump.org/" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">文档</span><span class="lang-en" hidden>Documentation</span>
+        </a>
+        <a href="https://www.satdump.org/articles/index.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">文章 / 博客</span><span class="lang-en" hidden>Articles / Blog</span>
+        </a>
+        <a href="https://www.satdump.org/Satellite-List.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">卫星列表</span><span class="lang-en" hidden>Satellite List</span>
+        </a>
+        <a href="https://www.satdump.org/credits.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">贡献者</span><span class="lang-en" hidden>Contributors</span>
+        </a>
+        <a href="https://matrix.to/#/#satdump:altillimity.com" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">Matrix 群聊</span><span class="lang-en" hidden>Matrix Chat</span>
+        </a>
+        <div class="nav-caption">
+          <span class="lang-zh">实时卫星数据</span><span class="lang-en" hidden>Live Satellite Data</span>
+        </div>
+        <a href="https://www.satdump.org/ggak.htm" target="_blank" rel="noopener noreferrer">
+          <span class="lang-zh">GGAK 实时数据</span><span class="lang-en" hidden>GGAK Live Data</span>
+        </a>
       </nav>
       <div class="sidebar-footer">
-        <button id="lang-toggle" class="icon-btn" title="切换语言">EN</button>
-        <button id="theme-toggle" class="icon-btn" title="切换主题">🌙</button>
+        <button type="button" id="lang-toggle" class="icon-btn" title="切换语言 / Switch language">EN</button>
+        <button type="button" id="theme-toggle" class="icon-btn" title="切换主题 / Toggle theme">🌙</button>
       </div>
     </aside>
 
@@ -128,6 +157,15 @@
           <p>This edition is distributed under the original project's license. See <a href="https://docs.satdump.org" target="_blank" rel="noopener">docs.satdump.org</a> for detailed documentation, and the <a href="https://github.com/MC-blone/Satdump-1.2.3" target="_blank" rel="noopener">GitHub repo</a> for source code and issue reporting.</p>
         </div>
       </section>
+
+      <footer class="site-footer">
+        <div class="lang-zh">
+          <p>SatDump® 的版权归原 SatDump 项目所有者所有；SatDump® 是注册商标。本站是社区衍生版本的非官方页面，与 SatDump 官方项目无隶属关系。</p>
+        </div>
+        <div class="lang-en" hidden>
+          <p>Copyright of SatDump® belongs to the original SatDump project owner; SatDump® is a registered trademark. This is an unofficial page for a community derivative and is not affiliated with the official SatDump project.</p>
+        </div>
+      </footer>
     </main>
   </div>
 
