@@ -47,7 +47,6 @@
             },
             "cadu": {
                 "meteor_hrpt_decoder": {
-                    "Use Fix": false
                 }
             },
             "products": {

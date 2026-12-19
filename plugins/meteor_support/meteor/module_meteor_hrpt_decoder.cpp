@@ -23,6 +23,7 @@ namespace meteor
         mtvza_reader2.endian_mode = true; // MTVZA2 必须设置大端模式
         def = std::make_shared<CADUDeframer>();
         soft_buffer = new int8_t[BUFFER_SIZE];
+        constellation.setAgc(true);
 
         // ★ 读取 Fix 参数
         use_fix = d_parameters.contains("Use Fix") ? d_parameters["Use Fix"].get<bool>() : false;
@@ -249,15 +250,18 @@ namespace meteor
         if (!streamingInput)
             ImGui::ProgressBar((double)progress / (double)filesize, ImVec2(ImGui::GetContentRegionAvail().x, 20 * ui_scale));
 
-        // ★ 恢复底部的计数栏
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::TextColored(style::theme.green, "MSU-MR: %d", msumr_reader.lines);
-        ImGui::SameLine();
-        ImGui::TextColored(style::theme.orange, " |  MTVZA: %d", std::max(mtvza_reader.lines, mtvza_reader2.lines));
-        ImGui::SameLine();
-        ImGui::TextColored(style::theme.blue, " |  BIS-M: %d", bism_reader.get_lines());
+        ImGui::End();
 
+        // ★ 行数显示放在独立的可移动 ImGui 悬浮窗
+        ImGui::SetNextWindowSize({230 * ui_scale, 0});
+        if (ImGui::Begin("METEOR Lines", NULL, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoResize))
+        {
+            ImGui::TextColored(style::theme.green, "MSU-MR: %d", msumr_reader.lines);
+            ImGui::SameLine();
+            ImGui::TextColored(style::theme.orange, " |  MTVZA: %d", std::max(mtvza_reader.lines, mtvza_reader2.lines));
+            ImGui::SameLine();
+            ImGui::TextColored(style::theme.blue, " |  BIS-M: %d", bism_reader.get_lines());
+        }
         ImGui::End();
     }
 
