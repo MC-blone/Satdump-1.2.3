@@ -7,6 +7,7 @@
 #endif
 #include "logger.h"
 #include <filesystem>
+#include <algorithm>
 #include "satdump_vars.h"
 #include "core/exception.h"
 
@@ -48,9 +49,17 @@ void loadPlugins(std::map<std::string, std::shared_ptr<satdump::Plugin>> &loaded
 #ifdef __ANDROID__
     plugins_paths.push_back(android_plugins_dir + "/");
 #else
-    if (std::filesystem::exists("plugins"))
-        plugins_paths.push_back("./plugins");              // Try local plugins directory first
-    plugins_paths.push_back(satdump::LIBPATH + "plugins"); // Followed by system
+    plugins_paths = satdump::getPluginSearchPaths();
+
+    // Also include the platform-specific library path computed at startup.
+    if (!satdump::LIBPATH.empty())
+    {
+        std::string lib_plugins = (std::filesystem::path(satdump::LIBPATH) / "plugins").string();
+        std::error_code ec;
+        if (std::filesystem::is_directory(lib_plugins, ec) &&
+            std::find(plugins_paths.begin(), plugins_paths.end(), lib_plugins) == plugins_paths.end())
+            plugins_paths.push_back(lib_plugins);
+    }
 #endif
 
     // Get platform file extensions
@@ -65,36 +74,47 @@ void loadPlugins(std::map<std::string, std::shared_ptr<satdump::Plugin>> &loaded
     // Load all plugins
     for (std::string &plugins_path : plugins_paths)
     {
+        std::error_code dir_error;
+        if (!std::filesystem::is_directory(plugins_path, dir_error))
+            continue;
+
         logger->info("Loading plugins from " + plugins_path);
 
-        std::filesystem::recursive_directory_iterator pluginIterator(plugins_path);
-        std::error_code iteratorError;
-        while (pluginIterator != std::filesystem::recursive_directory_iterator())
+        try
         {
-            std::string path = pluginIterator->path().string();
-            if (!std::filesystem::is_regular_file(pluginIterator->path()) || pluginIterator->path().extension() != extension)
-                goto skip_this;
+            std::filesystem::recursive_directory_iterator pluginIterator(plugins_path);
+            std::error_code iteratorError;
+            while (pluginIterator != std::filesystem::recursive_directory_iterator())
+            {
+                std::string path = pluginIterator->path().string();
+                if (!std::filesystem::is_regular_file(pluginIterator->path()) || pluginIterator->path().extension() != extension)
+                    goto skip_this;
 
 #ifdef __ANDROID__
-            if (path.find("libandroid_imgui.so") != std::string::npos ||
-                path.find("libsatdump_core.so") != std::string::npos ||
-                path.find("libsatdump_interface.so") != std::string::npos)
-                goto skip_this;
+                if (path.find("libandroid_imgui.so") != std::string::npos ||
+                    path.find("libsatdump_core.so") != std::string::npos ||
+                    path.find("libsatdump_interface.so") != std::string::npos)
+                    goto skip_this;
 #endif
-            try
-            {
-                std::shared_ptr<satdump::Plugin> pl = loadPlugin(path);
-                loaded_plugins.insert({pl->getID(), pl});
-            }
-            catch (std::runtime_error &e)
-            {
-                logger->error(e.what());
-            }
+                try
+                {
+                    std::shared_ptr<satdump::Plugin> pl = loadPlugin(path);
+                    loaded_plugins.insert({pl->getID(), pl});
+                }
+                catch (std::runtime_error &e)
+                {
+                    logger->error(e.what());
+                }
 
-        skip_this:
-            pluginIterator.increment(iteratorError);
-            if (iteratorError)
-                logger->critical(iteratorError.message());
+            skip_this:
+                pluginIterator.increment(iteratorError);
+                if (iteratorError)
+                    logger->critical(iteratorError.message());
+            }
+        }
+        catch (const std::exception &e)
+        {
+            logger->error("Error while reading plugins from " + plugins_path + " : " + e.what());
         }
 
         if (loaded_plugins.size() > 0)

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include "dll_export.h"
 
 #ifndef RESOURCES_PATH
@@ -19,4 +20,9 @@ namespace satdump
 {
    SATDUMP_DLL extern std::string RESPATH;
    SATDUMP_DLL extern std::string LIBPATH;
+
+   // Candidate roots containing resources/, pipelines/ and satdump_cfg.json
+   SATDUMP_DLL const std::vector<std::string> &getResourceSearchPaths();
+   // Candidate directories directly containing plugin .so/.dll/.dylib files
+   SATDUMP_DLL const std::vector<std::string> &getPluginSearchPaths();
 }
