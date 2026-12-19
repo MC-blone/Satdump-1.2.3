@@ -117,6 +117,16 @@ target_link_libraries(limesuite PRIVATE usb)
 # target_compile_definitions(limesuite PUBLIC LIBBLADERF_SEARCH_PREFIX="./")
 
 # LibIIO
+# Android 版 libiio 默认只编了 USB 后端，PlutoSDR 的 IP 模式需要网络后端。
+set(IIO_CONFIG_FILE "${CMAKE_CURRENT_SOURCE_DIR}/deps/libiio/iio-config.h")
+file(READ "${IIO_CONFIG_FILE}" IIO_CONFIG_CONTENT)
+if(IIO_CONFIG_CONTENT MATCHES "#define WITH_NETWORK_BACKEND 0")
+  string(REPLACE "#define WITH_NETWORK_BACKEND 0"
+                 "#define WITH_NETWORK_BACKEND 1"
+                 IIO_CONFIG_CONTENT "${IIO_CONFIG_CONTENT}")
+  file(WRITE "${IIO_CONFIG_FILE}" "${IIO_CONFIG_CONTENT}")
+endif()
+
 file(GLOB_RECURSE libiio_cpps deps/libiio/*.c)
 add_library(iio STATIC ${libiio_cpps})
 target_include_directories(iio PRIVATE deps/libiio/ deps/libiio/deps deps/libusb)
